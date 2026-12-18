@@ -1,0 +1,7 @@
+[
+  {
+    "directory": "/home/joshuashearussell/Documents/Experiments/mlss-rs/recomp-mlss-rust",
+    "command": "clang -I/home/joshuashearussell/Documents/Experiments/mlss-rs/recomp-mlss/framework/include -c /home/joshuashearussell/Documents/Experiments/mlss-rs/recomp-mlss/generated_c/recompiled_000.c",
+    "file": "/home/joshuashearussell/Documents/Experiments/mlss-rs/recomp-mlss/generated_c/recompiled_000.c"
+  }
+]

@@ -1,0 +1,46 @@
+[package]
+name = "mlss-player"
+version = "0.1.0"
+edition = "2021"
+description = "MLSS (USA) native recomp - full Rust port"
+
+[[bin]]
+name = "mlss-player"
+path = "src/main.rs"
+
+[dependencies]
+mlss-recomp-rt = { path = "../mlss-recomp-rt" }
+mlss-gba = { path = "../mlss-gba", default-features = false }
+mlss-core = { path = "../mlss-core" }
+mlss-ppu = { path = "../mlss-ppu" }
+dispatch-table = { path = "../dispatch-table" }
+
+# Graphics & windowing
+wgpu = "0.19"
+winit = "0.30"
+raw-window-handle = "0.6"
+pollster = "0.3"
+
+# Audio
+cpal = "0.15"
+rodio = "0.20"
+
+# Asset loading
+image = { version = "0.25", features = ["png", "jpeg"] }
+bytemuck = { version = "1.14", features = ["derive"] }
+
+# Math
+glam = "0.24"
+
+# Logging
+env_logger = "0.11"
+log = "0.4"
+
+[profile.release]
+opt-level = 3
+codegen-units = 1
+lto = true
+panic = "abort"
+
+[profile.dev]
+panic = "abort"

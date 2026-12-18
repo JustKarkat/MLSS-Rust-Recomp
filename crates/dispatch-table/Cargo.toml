@@ -1,0 +1,9 @@
+[package]
+name = "dispatch-table"
+version = "0.1.0"
+edition = "2021"
+description = "Dispatch table for MLSS recompiled functions"
+
+[lib]
+name = "dispatch_table"
+path = "src/lib.rs"

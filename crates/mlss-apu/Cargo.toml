@@ -1,0 +1,8 @@
+[package]
+name = "mlss-apu"
+description = "GBA audio: PSG channels, direct-sound FIFOs, mixer"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]

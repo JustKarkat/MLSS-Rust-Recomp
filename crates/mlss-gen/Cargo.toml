@@ -1,0 +1,10 @@
+[package]
+name = "mlss-gen"
+description = "GENERATED: the whole game translated to Rust at build time from the user's ROM"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+mlss-core.workspace = true
+mlss-game.workspace = true

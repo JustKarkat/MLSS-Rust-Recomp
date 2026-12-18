@@ -1,0 +1,23 @@
+[package]
+name = "mlss-recomp-rt"
+version = "0.1.0"
+edition = "2021"
+description = "Runtime ABI for MLSS recompiled corpus"
+
+[dependencies]
+mlss-arm = { path = "../mlss-arm" }
+mlss-core = { path = "../mlss-core" }
+mlss-gba = { path = "../mlss-gba", default-features = false }
+dispatch-table = { path = "../dispatch-table" }
+
+[lib]
+name = "mlss_recomp_rt"
+crate-type = ["rlib"]
+
+[profile.release]
+opt-level = 3
+codegen-units = 1
+panic = "abort"
+
+[profile.dev]
+panic = "abort"

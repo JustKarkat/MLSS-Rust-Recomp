@@ -1,0 +1,8 @@
+[package]
+name = "mlss-arm"
+description = "ARM7TDMI (ARMv4T) instruction decoder, semantic IR and disassembler"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]

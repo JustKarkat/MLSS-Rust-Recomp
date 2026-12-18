@@ -1,0 +1,9 @@
+[package]
+name = "mlss-core"
+description = "CPU state, instruction executors and the reference interpreter"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+mlss-arm.workspace = true

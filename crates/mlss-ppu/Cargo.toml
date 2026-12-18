@@ -1,0 +1,8 @@
+[package]
+name = "mlss-ppu"
+description = "GBA scanline renderer (pure function of IO/VRAM/palette/OAM)"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]

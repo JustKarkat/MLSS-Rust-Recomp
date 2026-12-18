@@ -1,0 +1,13 @@
+# Never commit anything derived from Nintendo's ROM.
+*.gba
+*.gb
+*.nes
+*.sav
+*.bin
+/assets/
+/pack/
+/gen/
+/target/
+/.ref/
+# local config
+*.toml.local

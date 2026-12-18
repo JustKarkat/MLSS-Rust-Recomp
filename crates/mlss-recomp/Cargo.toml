@@ -1,0 +1,10 @@
+[package]
+name = "mlss-recomp"
+description = "Static recompiler: function discovery + ARM/Thumb -> Rust lifter"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+mlss-arm.workspace = true
+mlss-core.workspace = true
