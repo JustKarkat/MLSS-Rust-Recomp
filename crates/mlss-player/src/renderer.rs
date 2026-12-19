@@ -44,6 +44,8 @@ impl Vertex {
 struct Uniforms {
     transform: [[f32; 4]; 4],
     screen_size: [f32; 2],
+    // Pad to 16-byte alignment for wgpu uniform buffers (72 -> 80 bytes).
+    _pad: [f32; 2],
 }
 
 pub struct Renderer {
@@ -66,13 +68,8 @@ pub struct Renderer {
 }
 
 impl Renderer {
-    pub async fn new(surface: wgpu::Surface<'static>, width: u32, height: u32) -> Result<Self, Box<dyn std::error::Error>> {
+    pub async fn new(instance: &wgpu::Instance, surface: wgpu::Surface<'static>, width: u32, height: u32) -> Result<Self, Box<dyn std::error::Error>> {
         let size = winit::dpi::PhysicalSize::new(width, height);
-
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::PRIMARY,
-            ..Default::default()
-        });
 
         let surface = surface;
 
@@ -128,6 +125,7 @@ impl Renderer {
             contents: bytemuck::cast_slice(&[Uniforms {
                 transform: glam::Mat4::IDENTITY.to_cols_array_2d(),
                 screen_size: [GBA_W as f32, GBA_H as f32],
+                _pad: [0.0; 2],
             }]),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });

@@ -71,13 +71,15 @@ impl ApplicationHandler for App {
                 g_cpu.cpsr = 0xD3; // ARM mode, IRQ/FIQ disabled, System mode
             }
             
-            // Set GBA hardware for runtime
-            let gba_ptr = &mut gba as *mut _;
+            // Set GBA hardware for runtime — must take the pointer AFTER moving
+            // gba into self.gba so the pointer remains valid.
+            self.gba = Some(gba);
+            let gba_ptr = self.gba.as_mut().unwrap() as *mut Gba;
             runtime_set_gba_hardware(gba_ptr);
             
-            // Initialize renderer with the surface
-            self.renderer = Some(pollster::block_on(renderer::Renderer::new(surface, 480, 320)).unwrap());
-            self.gba = Some(gba);
+            // Initialize renderer with the surface (share App's wgpu Instance so
+            // the surface and adapter come from the same instance).
+            self.renderer = Some(pollster::block_on(renderer::Renderer::new(&self.instance, surface, 480, 320)).unwrap());
         }
     }
 
@@ -236,11 +238,11 @@ fn run_frame(gba: &mut Gba) {
 
 fn main() {
     env_logger::init();
-    
+
     let event_loop = EventLoop::new().unwrap();
-    
+
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::default());
-    
+
     let mut app = App {
         window: None,
         renderer: None,
@@ -248,6 +250,6 @@ fn main() {
         gba: None,
         frame_count: 0,
     };
-    
+
     event_loop.run_app(&mut app).unwrap();
 }
