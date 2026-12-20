@@ -10,7 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 mlss-recomp-rt = { path = "../mlss-recomp-rt" }
-mlss-gba = { path = "../mlss-gba", default-features = false }
+mlss-gba = { path = "../mlss-gba", default-features = false, features = ["audio"] }
 mlss-core = { path = "../mlss-core" }
 mlss-ppu = { path = "../mlss-ppu" }
 dispatch-table = { path = "../dispatch-table" }

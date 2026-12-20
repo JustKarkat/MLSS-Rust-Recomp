@@ -19,7 +19,7 @@ mod guest;
 mod renderer;
 
 use std::sync::Arc;
-use mlss_gba::{Gba, FrameSink, FrameBuffer, Input};
+use mlss_gba::{AudioOutput, Gba, FrameSink, FrameBuffer, Input};
 use mlss_ppu;
 use winit::event_loop::{EventLoop, ActiveEventLoop};
 use winit::window::Window;
@@ -34,6 +34,9 @@ struct App {
     instance: wgpu::Instance,
     frame_count: u64,
     guest: Option<guest::Guest>,
+    /// APU output stream (cpal). Drains the APU sample buffer on the host
+    /// output device; None if no audio device is available.
+    audio: Option<AudioOutput>,
     /// Key events queued by the UI thread; applied only while the guest is parked.
     pending_keys: Vec<KeyEvent>,
 }
@@ -50,6 +53,7 @@ impl App {
             }),
             frame_count: 0,
             guest: None,
+            audio: None,
             pending_keys: Vec::new(),
         }
     }
@@ -71,7 +75,14 @@ impl ApplicationHandler for App {
             let rom = load_rom(rom_path.as_deref());
             let mut gba = Gba::new(rom);
             gba.boot();
-            
+
+            // Audio: play APU samples on the host output device. Non-fatal if
+            // no default output device exists — the game still runs silently.
+            let audio = AudioOutput::new(&gba.apu).ok();
+            if audio.is_none() {
+                eprintln!("[audio] no default output device — running without sound");
+            }
+
             // Initialize CPU state - start at entry point 0x080000C0 (ARM mode)
             unsafe {
                 g_cpu.R[15] = 0x080000C0;
@@ -80,6 +91,7 @@ impl ApplicationHandler for App {
             
             // Set GBA hardware for runtime — must take the pointer AFTER moving
             // gba into self.gba so the pointer remains valid.
+            self.audio = audio;
             self.gba = Some(gba);
             let gba_ptr = self.gba.as_mut().unwrap() as *mut Gba;
             runtime_set_gba_hardware(gba_ptr);
@@ -128,7 +140,7 @@ impl ApplicationHandler for App {
                             update_input(&mut gba.input, &k);
                         }
                         if let Some(renderer) = &mut self.renderer {
-                            if let Err(e) = renderer.render(&gba.fb.0) {
+                            if let Err(e) = renderer.render(&gba.fb.0, &gba.input) {
                                 eprintln!("Render error: {:?}", e);
                             }
                         }
