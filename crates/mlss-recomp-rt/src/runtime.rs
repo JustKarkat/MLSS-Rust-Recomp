@@ -1,17 +1,118 @@
 //! Core runtime functions — the C ABI surface the translated corpus calls.
 //! Signatures mirror `framework/include/runtime_arm.h` exactly.
 
+use std::collections::HashMap;
+
 use crate::{
     g_cpu, g_runtime_cycles, g_runtime_fn_entry_hook, g_runtime_slow_path,
     g_runtime_resume_pc, g_runtime_tail_arg,
 };
 use super::cpu::ArmCpuState;
+use crate::{bios_hle, interp};
 use mlss_arm::Size;
 use mlss_core::bus::Bus;
 use mlss_gba::Gba;
 
 // Global reference to the GBA hardware (set by mlss-player at startup)
 static mut GBA_HARDWARE: Option<*mut Gba> = None;
+
+/// Registry of native handlers for RAM-resident code.
+///
+/// Key: `(pc, thumb)` — the dispatch address and instruction-set state.
+/// Value: a native Rust handler that implements the same logic as the
+/// RAM-resident guest code and ends by calling [`runtime_dispatch`] to
+/// hand control back to the dispatch loop.
+///
+/// Registered via [`register_ram_template`] (called from mlss-player at
+/// init time). Consulted by [`g_runtime_ram_dispatch_hook`] on every
+/// dispatch miss at a RAM address, before falling back to the interpreter.
+static mut RAM_TEMPLATES: Option<HashMap<(u32, bool), unsafe extern "C" fn()>> = None;
+
+/// Register a native handler for a RAM-resident function at `pc`.
+///
+/// Called from mlss-player during initialization, once per hot RAM function.
+/// The handler is invoked instead of interpreting when the dispatch loop
+/// misses at `(pc, thumb)`. It must end by calling [`runtime_dispatch`]
+/// with the next dispatchable PC.
+pub fn register_ram_template(pc: u32, thumb: bool, handler: unsafe extern "C" fn()) {
+    unsafe {
+        let map = RAM_TEMPLATES.get_or_insert_with(HashMap::new);
+        map.insert((pc, thumb), handler);
+    }
+}
+
+/// Dispatch hook for RAM-resident code. Called from [`dispatch_loop`] when a
+/// PC misses the fixed dispatch table. If a native template is registered
+/// for this `(pc, thumb)`, calls it and returns `1`; otherwise returns `0`.
+///
+/// The handler runs the guest function natively and ends with
+/// `runtime_dispatch(next_pc)`, so control returns to the dispatch loop.
+#[no_mangle]
+pub extern "C" fn ram_dispatch_hook(pc: u32, thumb: u32) -> i32 {
+    unsafe {
+        if let Some(map) = &RAM_TEMPLATES {
+            if let Some(handler) = map.get(&(pc, thumb != 0)) {
+                handler();
+                1
+            } else {
+                0
+            }
+        } else {
+            0
+        }
+    }
+}
+
+/// Native RAM template for IWRAM function at 0x03002478 (ARM mode).
+///
+/// Disassembly:
+///   03002478: sub  r1, r1, #1       ; count--
+///   0300247c: mov  r2, #0
+///   03002480: add  r3, r0, #0x1a    ; r3 = base + 0x1a
+///   03002484: str  r2, [r0, #8]     ; [base+8] = 0
+///   03002488: mov  r0, #1           ; fill value = 1
+///   0300248c: strh r0, [r3], #0x14  ; [r3] = 1, r3 += 0x14
+///   03002490: subs r1, r1, #1       ; count--, set flags
+///   03002494: bne  #0x300248c       ; loop if count != 0
+///   03002498: bx   lr               ; return
+///
+/// Entry: r0 = base pointer, r1 = element count
+/// Exit:  r0 = 1, r1 = 0, r2 = 0, r3 = base + 0x1a + (count-1)*0x14
+///        Returns via `bx lr` → dispatch to LR.
+#[no_mangle]
+pub extern "C" fn ram_template_03002478() {
+    unsafe {
+        let c = cpu();
+        let base = c.R[0];
+        let mut count = c.R[1].wrapping_sub(1); // sub r1, r1, #1
+
+        // str r2, [r0, #8]  —  [base+8] = 0
+        bus_write_u32(base.wrapping_add(8), 0);
+
+        // mov r0, #1  —  fill value
+        let fill: u16 = 1;
+
+        // Loop: strh r0, [r3], #0x14 ; subs r1, r1, #1 ; bne loop
+        let mut ptr = base.wrapping_add(0x1a);
+        while count != 0 {
+            bus_write_u16(ptr, fill);
+            ptr = ptr.wrapping_add(0x14);
+            count = count.wrapping_sub(1);
+        }
+
+        // Write back clobbered registers (r0-r3 are scratch; r4+ preserved by ARM ABI).
+        // r0 = 1 (from mov r0, #1), r1 = 0 (after loop), r2 = 0 (from mov r2, #0).
+        c.R[0] = 1;
+        c.R[1] = 0;
+        c.R[2] = 0;
+        // r3 holds the final pointer value after the loop.
+        // Note: r3 is a scratch register per AAPCS, caller must not rely on it.
+
+        // bx lr → dispatch to LR, updating CPSR.T from LR bit 0 (like ARM bx instruction).
+        let next_pc = c.R[14];
+        runtime_dispatch_with_exchange(next_pc);
+    }
+}
 
 /// Set the GBA hardware instance (called once at startup by mlss-player)
 #[no_mangle]
@@ -53,573 +154,115 @@ pub extern "C" fn runtime_dispatch_with_exchange(target_pc: u32) {
     }
 }
 
-/// Dispatch miss: try the interpreter fallback before parking.
+/// Dispatch miss: interpret guest code until it re-enters the dispatch table.
+///
+/// Exported with the header's `void` signature; the dispatch loop uses
+/// [`handle_dispatch_miss`] directly so it can tell "resolved" from "stuck".
 #[no_mangle]
 pub extern "C" fn runtime_dispatch_miss(addr: u32) {
-    eprintln!(
-        "[dispatch miss] pc={:#010x} thumb={} — trying interpreter fallback",
-        addr & !1,
-        addr & 1
-    );
-    // Use CPSR T bit for ARM/Thumb mode (addr has bit 0 cleared by caller).
-    let thumb = unsafe { (g_cpu.cpsr >> 5) & 1 != 0 };
-    let result = interpreter_step(addr, thumb);
-    match result {
-        InterpResult::JumpToTable(new_pc, new_thumb) => {
-            // PC now points at code that IS in the dispatch table — resume there.
-            unsafe {
-                g_cpu.R[15] = new_pc; // PC stays even; T bit in CPSR indicates mode
-                if new_thumb {
-                    g_cpu.cpsr |= 1 << 5;
-                } else {
-                    g_cpu.cpsr &= !(1 << 5);
-                }
-            }
-        }
-        InterpResult::Swi(swi_imm) => {
-            runtime_swi(swi_imm);
-        }
-        InterpResult::Stuck => {
+    handle_dispatch_miss(addr);
+}
+
+/// Guest cycles charged per interpreted instruction (rough: ~1S+waitstates).
+const INTERP_CYCLES_PER_INSN: u32 = 3;
+/// Max instructions interpreted per miss before yielding back to the loop.
+const INTERP_BUDGET: u32 = 200_000;
+/// CPSR bit 7: IRQ disable.
+const FLAG_I: u32 = 1 << 7;
+/// Sentinel LR for an IRQ-dispatched handler: when the handler branches here
+/// (`bx lr` with `lr = IRQ_RETURN_STUB`), we restore the interrupted context
+/// and resume the guest where it was interrupted.
+const IRQ_RETURN_STUB: u32 = 0xFFFF_FFF0;
+
+/// Interpreter memory adaptor: all accesses go through the GBA bus.
+struct BusMem;
+
+impl interp::Mem for BusMem {
+    fn read8(&mut self, a: u32) -> u8 { bus_read_u8(a) }
+    fn read16(&mut self, a: u32) -> u16 { bus_read_u16(a) }
+    fn read32(&mut self, a: u32) -> u32 { bus_read_u32(a) }
+    fn write8(&mut self, a: u32, v: u8) { bus_write_u8(a, v) }
+    fn write16(&mut self, a: u32, v: u16) { bus_write_u16(a, v) }
+    fn write32(&mut self, a: u32, v: u32) { bus_write_u32(a, v) }
+}
+
+#[inline]
+unsafe fn cpu() -> &'static mut ArmCpuState {
+    &mut *std::ptr::addr_of_mut!(g_cpu)
+}
+
+static mut MISS_COUNTS: Option<std::collections::HashMap<(u32, bool), u32>> = None;
+
+/// Count a miss; returns how many times this (pc, thumb) has now missed.
+fn note_miss(addr: u32, thumb: bool) -> u32 {
+    unsafe {
+        let map = (*std::ptr::addr_of_mut!(MISS_COUNTS)).get_or_insert_with(Default::default);
+        let c = map.entry((addr, thumb)).or_insert(0);
+        *c += 1;
+        *c
+    }
+}
+
+/// Snapshot of miss counts, most frequent first (for host-side summaries).
+pub fn miss_summary() -> Vec<(u32, bool, u32)> {
+    unsafe {
+        let mut v: Vec<_> = (*std::ptr::addr_of_mut!(MISS_COUNTS))
+            .as_ref()
+            .map(|m| m.iter().map(|(&(a, t), &c)| (a, t, c)).collect())
+            .unwrap_or_default();
+        v.sort_by(|a, b| b.2.cmp(&a.2));
+        v
+    }
+}
+
+/// Returns `true` when PC now points at dispatchable code (or the budget ran
+/// out and the loop should simply call us again); `false` if the interpreter
+/// hit an instruction it cannot execute (PC left on that instruction).
+fn handle_dispatch_miss(raw_pc: u32) -> bool {
+    unsafe {
+        let thumb0 = cpu().cpsr & interp::FLAG_T != 0;
+        let addr0 = raw_pc & !1;
+        let n = note_miss(addr0, thumb0);
+        // Log on powers of two so hot misses are visible without flooding stderr.
+        if n.is_power_of_two() {
             eprintln!(
-                "[dispatch miss] pc={:#010x} — interpreter fallback stuck, parking",
-                addr & !1
+                "[dispatch miss] pc={:#010x} thumb={} cpsr={:#010x} lr={:#010x} count={} — interpreting",
+                addr0, thumb0 as u8, cpu().cpsr, cpu().R[14], n
             );
-            unsafe {
-                g_cpu.R[15] = addr & !1;
+        }
+        cpu().R[15] = addr0;
+        let mut mem = BusMem;
+        for i in 0..INTERP_BUDGET {
+            let thumb = cpu().cpsr & interp::FLAG_T != 0;
+            let pc = cpu().R[15] & if thumb { !1 } else { !3 };
+            if i > 0 && crate::dispatch_lookup(pc, thumb).is_some() {
+                cpu().R[15] = pc;
+                return true;
+            }
+            match interp::step(cpu(), &mut mem) {
+                interp::Step::Next => {}
+                interp::Step::Swi(n) => runtime_swi(n),
+                interp::Step::Undefined(w) => {
+                    eprintln!(
+                        "[interp STUCK] pc={:#010x} instr={:#x} thumb={} cpsr={:#010x} — undefined/unsupported",
+                        pc, w, thumb as u8, cpu().cpsr
+                    );
+                    cpu().R[15] = pc;
+                    return false;
+                }
+            }
+            runtime_tick(INTERP_CYCLES_PER_INSN);
+            // A pending, unmasked IRQ takes priority over continued
+            // interpretation: hand back to `dispatch_loop` to deliver it.
+            // Check periodically so VBlank (raised by `runtime_tick`) is
+            // serviced without adding a bus read to every instruction.
+            if (i & 63) == 0 && cpu().cpsr & FLAG_I == 0 && irq_pending() {
+                cpu().R[15] = pc;
+                return true;
             }
         }
+        true
     }
-}
-
-/// Result of one interpreter step.
-#[derive(Clone, Copy, Debug)]
-enum InterpResult {
-    /// PC now points at code in the dispatch table; resume compiled execution.
-    JumpToTable(u32, bool),
-    /// Encountered a SWI; delegate to runtime_swi.
-    Swi(u32),
-    /// Interpreter cannot proceed; park.
-    Stuck,
-}
-
-/// Execute one Thumb/Thumb-2 instruction starting at `pc`.
-/// Returns the next PC and whether it's Thumb, or a Swi/Stuck result.
-fn interpreter_step(mut pc: u32, mut thumb: bool) -> InterpResult {
-    let mut steps = 0u32;
-    const MAX_STEPS: u32 = 10_000;
-
-    while steps < MAX_STEPS {
-        steps += 1;
-
-        // Check if current PC is in the dispatch table — if so, bail out to compiled code.
-        if crate::dispatch_lookup(pc & !1, thumb) != None {
-            return InterpResult::JumpToTable(pc & !1, thumb);
-        }
-
-        // Check frame boundary before interpreting.
-        if is_frame_boundary_pc(pc & !1) {
-            return InterpResult::JumpToTable(pc & !1, thumb);
-        }
-
-        if thumb {
-            // Read a Thumb halfword.
-            let instr = unsafe { bus_read_u16(pc) } as u16;
-            match unsafe { thumb_exec(instr, &mut pc) } {
-                ThumbResult::Next => pc += 2,
-                ThumbResult::Swi(n) => return InterpResult::Swi(n),
-                ThumbResult::Stuck => {
-                    eprintln!("[interp STUCK] pc={:#010x} instr=0x{:04x}", pc, instr);
-                    return InterpResult::Stuck;
-                }
-            }
-            thumb = unsafe { (g_cpu.cpsr >> 5) & 1 != 0 };
-        } else {
-            // ARM: read a word.
-            let instr = unsafe { bus_read_u32(pc) };
-            match unsafe { arm_exec(instr, &mut pc) } {
-                ArmResult::Next => pc += 4,
-                ArmResult::Swi(n) => return InterpResult::Swi(n),
-                ArmResult::Stuck => return InterpResult::Stuck,
-            }
-            thumb = unsafe { (g_cpu.cpsr >> 5) & 1 != 0 };
-        }
-    }
-
-    InterpResult::Stuck
-}
-
-/// Check if PC is a known frame boundary.
-fn is_frame_boundary_pc(pc: u32) -> bool {
-    matches!(pc, 0x080000C0 | 0x080000F0 | 0x0800010C)
-}
-
-/// Thumb instruction execution result.
-enum ThumbResult {
-    Next,
-    Swi(u32),
-    Stuck,
-}
-
-/// Execute one Thumb instruction. Updates `pc` to the next instruction (branches
-/// modify `pc` directly).
-unsafe fn thumb_exec(instr: u16, pc: &mut u32) -> ThumbResult {
-    let op = (instr >> 11) & 0x1F;
-
-    match op {
-        0b10110 => {
-            // PUSH {regs, lr}: 1011 0101 R4R3R2R1R0 0000
-            if (instr & 0xFF00) == 0xB500 {
-                let reg_list = instr & 0xFF;
-                let mut sp = g_cpu.R[13];
-                // Push lr first (lowest address), then registers.
-                sp = sp.wrapping_sub(4);
-                unsafe { bus_write_u32(sp, g_cpu.R[14]) };
-                if reg_list & 1 != 0 {
-                    sp = sp.wrapping_sub(4);
-                    unsafe { bus_write_u32(sp, g_cpu.R[0]) };
-                }
-                for i in 1..8 {
-                    if reg_list & (1 << i) != 0 {
-                        sp = sp.wrapping_sub(4);
-                        unsafe { bus_write_u32(sp, g_cpu.R[i]) };
-                    }
-                }
-                g_cpu.R[13] = sp;
-                ThumbResult::Next
-            } else {
-                ThumbResult::Stuck
-            }
-        }
-        0b10111 => {
-            // POP {regs[, pc]}: 1011 110x R4R3R2R1R0 0000
-            if (instr & 0xFF00) == 0xBC00 {
-                let reg_list = instr & 0xFF;
-                let mut sp = g_cpu.R[13];
-                let mut val = 0u32;
-                for i in (0..8).rev() {
-                    if reg_list & (1 << i) != 0 {
-                        val = unsafe { bus_read_u32(sp) };
-                        g_cpu.R[i] = val;
-                        sp = sp.wrapping_add(4);
-                    }
-                }
-                // Pop pc if bit 8 (pc bit) is set — bit 8 is not in reg_list (it's bit 8 of the second byte)
-                // Actually for Thumb POP, bit 8 of the instruction indicates PC load.
-                if (instr >> 8) & 1 != 0 {
-                    val = unsafe { bus_read_u32(sp) };
-                    g_cpu.R[15] = val | 1; // Thumb mode on return
-                    sp = sp.wrapping_add(4);
-                }
-                g_cpu.R[13] = sp;
-                ThumbResult::Next
-            } else {
-                ThumbResult::Stuck
-            }
-        }
-        0b01101 => {
-            // BX / BLX: 0110 01xx xxxx xxxx
-            if (instr & 0xFF80) == 0x4780 {
-                // BX Rm: 0100 0111 1000 RRRR
-                let rm = (instr & 0xF) as usize;
-                let target = g_cpu.R[rm];
-                let t = (target & 1) != 0;
-                unsafe {
-                    g_cpu.cpsr = (g_cpu.cpsr & (!(1u32 << 5))) | ((t as u32) << 5);
-                }
-                *pc = target & !1;
-                ThumbResult::Next
-            } else {
-                ThumbResult::Stuck
-            }
-        }
-        0b00000 => {
-            // Shift register immediate / ADD Rd, Rn, Rm: 0000 00xx xxxxxxxx / 0000 1000 Rnnn Rddd mmm
-            if (instr & 0xFFC0) == 0x0000 {
-                // LSL Rd, Rs, #0 (NOP): 0000 0000 0000 0000
-                ThumbResult::Next
-            } else if (instr & 0xF800) == 0x0800 {
-                // ADD Rd, Rn, Rm: 0000 1000 Rnnn Rddd mmm
-                let rn = ((instr >> 6) & 7) as usize;
-                let rd = ((instr >> 3) & 7) as usize;
-                let rm = (instr & 7) as usize;
-                g_cpu.R[rd] = g_cpu.R[rn].wrapping_add(g_cpu.R[rm]);
-                ThumbResult::Next
-            } else if (instr & 0xFC00) == 0x8000 {
-                // ADD Rd, Rn, Rm variant: 1000 00xx Rnnn Rddd mmm
-                let rn = ((instr >> 6) & 7) as usize;
-                let rd = ((instr >> 3) & 7) as usize;
-                let rm = (instr & 7) as usize;
-                g_cpu.R[rd] = g_cpu.R[rn].wrapping_add(g_cpu.R[rm]);
-                ThumbResult::Next
-            } else {
-                ThumbResult::Stuck
-            }
-        }
-        0b00001 => {
-            // LDR/STR offset: 0100 01xx xxxxxxxx
-            // LDR Rd, [Rn, #imm5]: 0100 011 Rnn Rdd iiiii
-            // STR Rd, [Rn, #imm5]: 0100 010 Rnn Rdd iiiii
-            if (instr & 0xFE00) == 0x4400 {
-                let is_ldr = (instr >> 9) & 1 != 0;
-                let rn = ((instr >> 6) & 7) as usize;
-                let rd = ((instr >> 3) & 7) as usize;
-                let imm = (instr & 0x1F) as u32 * 4;
-                let addr = g_cpu.R[rn].wrapping_add(imm);
-                if is_ldr {
-                    g_cpu.R[rd] = unsafe { bus_read_u32(addr) };
-                } else {
-                    unsafe { bus_write_u32(addr, g_cpu.R[rd]); }
-                }
-                ThumbResult::Next
-            } else {
-                ThumbResult::Stuck
-            }
-        }
-        0b00100 => {
-            // ADD rd, rn, #imm / MOV Rd, #imm8 / MOV Rd, Rs / ADD Rd, Rn, Rm variant
-            if (instr & 0xF800) == 0x0000 {
-                let rn = ((instr >> 6) & 7) as usize;
-                let rd = ((instr >> 3) & 7) as usize;
-                let imm = instr & 7;
-                g_cpu.R[rd] = g_cpu.R[rn].wrapping_add(imm as u32);
-                ThumbResult::Next
-            } else if (instr & 0xFE00) == 0x2000 {
-                // MOV Rd, #imm8: 0010 000d dddd dddd
-                let rd = ((instr >> 8) & 7) as usize;
-                let imm = (instr & 0xFF) as u32;
-                g_cpu.R[rd] = imm;
-                ThumbResult::Next
-            } else if (instr & 0xFFC0) == 0x4700 {
-                // MOV Rd, Rs: 0100 0111 0000 RRR DDD
-                let rd = (instr & 7) as usize;
-                let rs = ((instr >> 3) & 7) as usize;
-                g_cpu.R[rd] = g_cpu.R[rs];
-                ThumbResult::Next
-            } else if (instr & 0xFC00) == 0x8000 {
-                // ADD Rd, Rn, Rm variant: 0100 00xx Rnnn Rddd mmm
-                let rn = ((instr >> 6) & 7) as usize;
-                let rd = ((instr >> 3) & 7) as usize;
-                let rm = (instr & 7) as usize;
-                g_cpu.R[rd] = g_cpu.R[rn].wrapping_add(g_cpu.R[rm]);
-                ThumbResult::Next
-            } else {
-                ThumbResult::Stuck
-            }
-        }
-        0b01000 => {
-            // ADD Rd, Rn, Rm: 0000 1000 Rnnn Rddd mmm
-            if (instr & 0xF800) == 0x0800 {
-                let rn = ((instr >> 6) & 7) as usize;
-                let rd = ((instr >> 3) & 7) as usize;
-                let rm = (instr & 7) as usize;
-                g_cpu.R[rd] = g_cpu.R[rn].wrapping_add(g_cpu.R[rm]);
-                ThumbResult::Next
-            } else if (instr & 0xFC00) == 0x4000 {
-                // ADD Rd, Rn, Rm variant: 0100 00xx Rnnn Rddd mmm
-                let rn = ((instr >> 6) & 7) as usize;
-                let rd = ((instr >> 3) & 7) as usize;
-                let rm = (instr & 7) as usize;
-                g_cpu.R[rd] = g_cpu.R[rn].wrapping_add(g_cpu.R[rm]);
-                ThumbResult::Next
-            } else {
-                ThumbResult::Stuck
-            }
-        }
-        0b01001 => {
-            // SUB rd, rn, #imm3: 000 nnn ddd iii
-            if (instr & 0xF800) == 0x0800 {
-                let rn = ((instr >> 6) & 7) as usize;
-                let rd = ((instr >> 3) & 7) as usize;
-                let imm = instr & 7;
-                g_cpu.R[rd] = g_cpu.R[rn].wrapping_sub(imm as u32);
-                ThumbResult::Next
-            } else if (instr & 0xFF00) == 0x4800 {
-                // LDR Rd, [PC, #imm8]: 0100 10Rd iiiiiiii
-                let rd = ((instr >> 8) & 7) as usize;
-                let imm = ((instr & 0xFF) as u32) * 4;
-                let addr = pc.wrapping_add(imm);
-                g_cpu.R[rd] = unsafe { bus_read_u32(addr) };
-                ThumbResult::Next
-            } else {
-                ThumbResult::Stuck
-            }
-        }
-        0b00011 => {
-            // ADD Rd, Rn, #imm3: 00011100 Rnnn Ddd iii
-            if (instr & 0xFC00) == 0x1C00 {
-                // ADD Rd, Rn, #imm3
-                let rn = ((instr >> 6) & 7) as usize;
-                let rd = ((instr >> 3) & 7) as usize;
-                let imm = (instr & 7) as u32;
-                g_cpu.R[rd] = g_cpu.R[rn].wrapping_add(imm);
-                ThumbResult::Next
-            } else {
-                ThumbResult::Stuck
-            }
-        }
-        0b00101 => {
-            // CMP Rd, #imm8: 0010 1000 xxxxxxxx
-            if (instr & 0xFF00) == 0x2800 {
-                let rn = ((instr >> 8) & 7) as usize;
-                let imm = (instr & 0xFF) as u32;
-                let val = g_cpu.R[rn].wrapping_sub(imm);
-                unsafe {
-                    let n = u32::from((val & (1 << 31)) != 0);
-                    let z = u32::from(val == 0);
-                    let c = u32::from(g_cpu.R[rn] >= imm);
-                    let v = u32::from((g_cpu.R[rn] ^ val) & (g_cpu.R[rn] ^ imm) & (1 << 31) != 0);
-                    g_cpu.cpsr = (g_cpu.cpsr & !0xF000_0000)
-                        | (n << 31) | (z << 30) | (c << 29) | (v << 28);
-                }
-                ThumbResult::Next
-            } else {
-                ThumbResult::Stuck
-            }
-        }
-        0b01010 => {
-            // MOV Rd, #imm8: 0010 000d dddd dddd
-            if (instr & 0xFE00) == 0x2000 {
-                let rd = ((instr >> 8) & 7) as usize;
-                let imm = (instr & 0xFF) as u32;
-                g_cpu.R[rd] = imm;
-                ThumbResult::Next
-            } else {
-                ThumbResult::Stuck
-            }
-        }
-        0b01110 => {
-            // Conditional branch: 0111 0cond xxxxxxxx
-            let cond = (instr >> 8) & 0xF;
-            let imm = (instr & 0xFF) as i8 as i32;
-            let passes = unsafe { cond_passes(cond as u32) };
-            if passes {
-                *pc = pc.wrapping_add(imm.wrapping_mul(2) as u32);
-            }
-            ThumbResult::Next
-        }
-        0b11100 => {
-            // B imm (unconditional): 1110 xxxxxxxxxxxxxxxx
-            if (instr & 0xF800) == 0xE000 {
-                let imm = (instr & 0x7FF) as i32;
-                let sign = if (instr >> 10) & 1 != 0 { -1 } else { 0 };
-                let offset = ((sign << 11) | imm) * 2;
-                *pc = pc.wrapping_add(offset as u32);
-                ThumbResult::Next
-            } else {
-                ThumbResult::Stuck
-            }
-        }
-        0b10111 => {
-            // Already handled above
-            ThumbResult::Stuck
-        }
-        0b11010 => {
-            // Conditional branch (BEQ/BNE/etc.): 1101 00cc xxxxxxxx
-            if (instr & 0xF000) == 0xD000 {
-                let cond = (instr >> 8) & 0xF;
-                let imm = (instr & 0xFF) as i8 as i32;
-                let passes = unsafe { cond_passes(cond as u32) };
-                if passes {
-                    *pc = pc.wrapping_add(imm.wrapping_mul(2) as u32);
-                }
-                ThumbResult::Next
-            } else {
-                ThumbResult::Stuck
-            }
-        }
-        0b11011 => {
-            // Conditional branch (BCS/CC/etc.): 1101 01cc xxxxxxxx
-            if (instr & 0xF000) == 0xD000 {
-                let cond = (instr >> 8) & 0xF;
-                let imm = (instr & 0xFF) as i8 as i32;
-                let passes = unsafe { cond_passes(cond as u32) };
-                if passes {
-                    *pc = pc.wrapping_add(imm.wrapping_mul(2) as u32);
-                }
-                ThumbResult::Next
-            } else {
-                ThumbResult::Stuck
-            }
-        }
-        0b01111 => {
-            // MOV Rd, #imm8: 0111 10Dx xxxxxxxx
-            if (instr & 0xFC00) == 0x7800 {
-                let rd = ((instr >> 8) & 7) as usize;
-                let imm = (instr & 0xFF) as u32;
-                g_cpu.R[rd] = imm;
-                ThumbResult::Next
-            } else {
-                ThumbResult::Stuck
-            }
-        }
-        0b11111 => {
-            // BL / BLX (immediate): 1111 1xxxxxxxxxxxxxxx (two halfwords)
-            if (instr & 0xF800) == 0xF800 {
-                // First halfword of BL
-                let imm11 = instr & 0x7FF;
-                let s = (instr >> 10) & 1;
-                *pc = pc.wrapping_add(2);
-                // Read second halfword
-                let instr2 = unsafe { bus_read_u16(*pc) } as u16;
-                if (instr2 & 0xF800) == 0xF000 {
-                    let imm11_2 = instr2 & 0x7FF;
-                    let sign = if (instr2 >> 10) & 1 != 0 { -1 } else { 0 };
-                    let imm32 = (sign << 12) | ((s as i32) << 11) | (imm11_2 as i32) | ((imm11 as i32) << 1);
-                    let target = pc.wrapping_add(imm32 as u32);
-                    // Push return address
-                    let sp = g_cpu.R[13].wrapping_sub(4);
-                    let ret = (*pc | 1) as u32;
-                    unsafe { bus_write_u32(sp, ret); } // return with Thumb
-                    g_cpu.R[13] = sp;
-                    g_cpu.R[14] = ret;
-                    *pc = target & !1;
-                    ThumbResult::Next
-                } else {
-                    ThumbResult::Stuck
-                }
-            } else {
-                ThumbResult::Stuck
-            }
-        }
-        0b10100 => {
-            // SWI: 1101 1111 xxxxxxxx
-            if (instr & 0xFF00) == 0xDF00 {
-                let swi_imm = instr & 0xFF;
-                ThumbResult::Swi(swi_imm as u32)
-            } else {
-                ThumbResult::Stuck
-            }
-        }
-        0b10000 => {
-            // LDR/STR Rd, [Rn, Rm]: 1000 01L Rnn Rdd mmm 000
-            if (instr & 0xFC00) == 0x8400 || (instr & 0xFC00) == 0x8C00 {
-                let is_ldr = (instr >> 9) & 1 != 0;
-                let rn = ((instr >> 6) & 7) as usize;
-                let rd = ((instr >> 3) & 7) as usize;
-                let rm = (instr & 7) as usize;
-                let addr = g_cpu.R[rn].wrapping_add(g_cpu.R[rm]);
-                if is_ldr {
-                    g_cpu.R[rd] = unsafe { bus_read_u32(addr) };
-                } else {
-                    unsafe { bus_write_u32(addr, g_cpu.R[rd]); }
-                }
-                ThumbResult::Next
-            } else if (instr & 0xFE00) == 0x2000 {
-                // MOV Rd, #imm8: 0010 000d dddd dddd
-                let rd = ((instr >> 8) & 7) as usize;
-                let imm = (instr & 0xFF) as u32;
-                g_cpu.R[rd] = imm;
-                ThumbResult::Next
-            } else if (instr & 0xFFC0) == 0x4000 {
-                // MOV Rd, Rs: 0100 0111 0000 RRR DDD
-                let rd = (instr & 7) as usize;
-                let rs = ((instr >> 3) & 7) as usize;
-                g_cpu.R[rd] = g_cpu.R[rs];
-                ThumbResult::Next
-            } else if (instr & 0xF800) == 0x0800 {
-                // ADD Rd, Rn, Rm: 0000 1000 Rnnn Rddd mmm
-                let rn = ((instr >> 6) & 7) as usize;
-                let rd = ((instr >> 3) & 7) as usize;
-                let rm = (instr & 7) as usize;
-                g_cpu.R[rd] = g_cpu.R[rn].wrapping_add(g_cpu.R[rm]);
-                ThumbResult::Next
-            } else if (instr & 0xFC00) == 0x4000 {
-                // ADD Rd, Rn, Rm variant: 0100 00xx Rnnn Rddd mmm
-                let rn = ((instr >> 6) & 7) as usize;
-                let rd = ((instr >> 3) & 7) as usize;
-                let rm = (instr & 7) as usize;
-                g_cpu.R[rd] = g_cpu.R[rn].wrapping_add(g_cpu.R[rm]);
-                ThumbResult::Next
-            } else if (instr & 0xF800) == 0x0800 {
-                // SUB Rd, Rn, Rm: 0000 1010 Rnnn Rddd mmm
-                let rn = ((instr >> 6) & 7) as usize;
-                let rd = ((instr >> 3) & 7) as usize;
-                let rm = (instr & 7) as usize;
-                g_cpu.R[rd] = g_cpu.R[rn].wrapping_sub(g_cpu.R[rm]);
-                ThumbResult::Next
-            } else if (instr & 0xF800) == 0x0800 {
-                // CMP Rn, Rm: 0000 1011 Rnnn Rddd mmm
-                let rn = ((instr >> 6) & 7) as usize;
-                let rm = (instr & 7) as usize;
-                let val = g_cpu.R[rn].wrapping_sub(g_cpu.R[rm]);
-                unsafe {
-                    let n = u32::from((val & (1 << 31)) != 0);
-                    let z = u32::from(val == 0);
-                    let c = u32::from(g_cpu.R[rn] >= g_cpu.R[rm]);
-                    let v = u32::from((g_cpu.R[rn] ^ g_cpu.R[rm]) & (g_cpu.R[rn] ^ val) & (1 << 31) != 0);
-                    g_cpu.cpsr = (g_cpu.cpsr & !0xF000_0000)
-                        | (n << 31) | (z << 30) | (c << 29) | (v << 28);
-                }
-                ThumbResult::Next
-            } else if (instr & 0xFC00) == 0x8000 {
-                // ADD Rd, Rn, Rm variant: 0100 00xx Rnnn Rddd mmm
-                let rn = ((instr >> 6) & 7) as usize;
-                let rd = ((instr >> 3) & 7) as usize;
-                let rm = (instr & 7) as usize;
-                g_cpu.R[rd] = g_cpu.R[rn].wrapping_add(g_cpu.R[rm]);
-                ThumbResult::Next
-            } else {
-                ThumbResult::Stuck
-            }
-        }
-        0b10001 => {
-            // LDR/STR Rd, [Rn, #imm5]: 1000 10L Rnn Rdd iiiii
-            if (instr & 0xFC00) == 0x8800 || (instr & 0xFC00) == 0x8000 {
-                let is_ldr = (instr >> 10) & 1 != 0;
-                let rn = ((instr >> 6) & 7) as usize;
-                let rd = ((instr >> 3) & 7) as usize;
-                let imm = (instr & 0x1F) as u32 * 4; // word offset
-                let addr = g_cpu.R[rn].wrapping_add(imm);
-                if is_ldr {
-                    let val = unsafe { bus_read_u32(addr) };
-                    g_cpu.R[rd] = val;
-                } else {
-                    unsafe { bus_write_u32(addr, g_cpu.R[rd]); }
-                }
-                ThumbResult::Next
-            } else if (instr & 0xFC00) == 0x8C00 || (instr & 0xFC00) == 0x8400 {
-                // LDR/STR Rd, [Rn, Rm]: 1000 01L Rnn Rdd mmm 000
-                let is_ldr = (instr >> 9) & 1 != 0;
-                let rn = ((instr >> 6) & 7) as usize;
-                let rd = ((instr >> 3) & 7) as usize;
-                let rm = (instr & 7) as usize;
-                let addr = g_cpu.R[rn].wrapping_add(g_cpu.R[rm]);
-                if is_ldr {
-                    g_cpu.R[rd] = unsafe { bus_read_u32(addr) };
-                } else {
-                    unsafe { bus_write_u32(addr, g_cpu.R[rd]); }
-                }
-                ThumbResult::Next
-            } else {
-                ThumbResult::Stuck
-            }
-        }
-        0b10010 => {
-            // LDR Rd, [PC, #imm8]: 0100 10Rd iiiiiiii
-            if (instr & 0xF800) == 0x4800 {
-                let rd = ((instr >> 8) & 7) as usize;
-                let imm = ((instr & 0xFF) as u32) * 4;
-                let addr = pc.wrapping_add(imm);
-                g_cpu.R[rd] = unsafe { bus_read_u32(addr) };
-                ThumbResult::Next
-            } else {
-                ThumbResult::Stuck
-            }
-        }
-        _ => ThumbResult::Stuck,
-    }
-}
-
-/// ARM instruction execution result.
-enum ArmResult {
-    Next,
-    Swi(u32),
-    Stuck,
-}
-
-/// Execute one ARM instruction.
-unsafe fn arm_exec(_instr: u32, _pc: &mut u32) -> ArmResult {
-    ArmResult::Stuck
 }
 
 /// Check if condition passes.
@@ -660,7 +303,29 @@ pub extern "C" fn runtime_tick(cycles: u32) {
     }
 }
 
-/// SWI: HLE hook first, otherwise SVC entry (stubbed).
+/// Optional host callback invoked from inside Halt / IntrWait / VBlankIntrWait.
+///
+/// Recompiled guest code lives on the host call stack and cannot be suspended,
+/// so "wait for VBlank" must run the host's frame step (advance hardware,
+/// render, present, pump window events) *from inside* the SWI. When unset the
+/// runtime just advances the hardware by one frame.
+#[no_mangle]
+pub static mut g_runtime_frame_hook: Option<extern "C" fn()> = None;
+
+const CYCLES_PER_FRAME: u32 = 280_896;
+
+unsafe fn frame_yield() {
+    match g_runtime_frame_hook {
+        Some(h) => h(),
+        None => gba().sync(CYCLES_PER_FRAME),
+    }
+}
+
+/// SWI: user hook first, then correct GBA BIOS HLE (see `bios_hle`).
+///
+/// NOTE: interrupt *delivery* to the game's handler at 0x03007FFC is not
+/// implemented yet; IntrWait/VBlankIntrWait therefore yield one frame and
+/// return without running the guest IRQ handler.
 #[no_mangle]
 pub extern "C" fn runtime_swi(swi_imm: u32) {
     unsafe {
@@ -669,83 +334,41 @@ pub extern "C" fn runtime_swi(swi_imm: u32) {
                 return;
             }
         }
-
-        // High-Level Emulation of GBA BIOS SWI calls.
-        match swi_imm {
-            0x00 => {
-                // SoftReset — reset CPU state, keep running
-                eprintln!("[swi] SoftReset");
-                g_cpu.R[15] = 0x080000C0;
-                g_cpu.cpsr = 0xD3;
-            }
-            0x01 => {
-                // RegisterRamReset — reset I/O register values
-                eprintln!("[swi] RegisterRamReset");
-            }
-            0x02 => {
-                // Halt — halt until interrupt (no-op for static recomp)
-                eprintln!("[swi] Halt");
-            }
-            0x03 => {
-                // Stop — stop (no-op)
-                eprintln!("[swi] Stop");
-            }
-            0x04 => {
-                // IntrWait — wait for interrupt (no-op)
-                eprintln!("[swi] IntrWait");
-            }
-            0x05 => {
-                // VBlankIntrWait — wait for VBlank (no-op)
-                eprintln!("[swi] VBlankIntrWait");
-            }
-            0x06 => {
-                // Div — signed division (r0 = r0 / r1, r1 = r0 % r1)
-                let r0 = g_cpu.R[0] as i32;
-                let r1 = g_cpu.R[1] as i32;
-                if r1 != 0 {
-                    g_cpu.R[0] = (r0 / r1) as u32;
-                    g_cpu.R[1] = (r0 % r1) as u32;
+        let mut regs = cpu().R;
+        let res = bios_hle::swi(swi_imm, &mut regs, &mut BusMem);
+        let pc = cpu().R[15];
+        cpu().R = regs;
+        cpu().R[15] = pc;
+        match res {
+            bios_hle::Hle::Done => {}
+            bios_hle::Hle::Halt => frame_yield(),
+            bios_hle::Hle::IntrWait { discard_old, mask } => {
+                if discard_old {
+                    let f = bus_read_u16(bios_hle::BIOS_IF_ADDR);
+                    bus_write_u16(bios_hle::BIOS_IF_ADDR, f & !mask);
                 }
+                frame_yield();
             }
-            0x0A => {
-                // Sprite1 / ObjCopy — sprite copy (no-op for now)
+            bios_hle::Hle::SoftReset { entry } => {
+                eprintln!("[swi] SoftReset -> {:#010x}", entry);
+                let mut a = 0x0300_7E00;
+                while a < 0x0300_8000 {
+                    bus_write_u32(a, 0);
+                    a += 4;
+                }
+                let c = cpu();
+                c.R = [0; 16];
+                c.banked_sp[3] = 0x0300_7FE0; // SVC
+                c.banked_sp[2] = 0x0300_7FA0; // IRQ
+                c.R[13] = 0x0300_7F00; // System
+                c.cpsr = 0x1F;
+                c.R[15] = entry;
             }
-            0x0B => {
-                // Sprite2 / ObjCopy8x8 — 8x8 sprite copy (no-op for now)
-            }
-            0x0C => {
-                // Sprite3 / BigObjCopy — no-op
-            }
-            0x0D => {
-                // Sprite4 / BigObjCopy8x8 — no-op
-            }
-            0x0E | 0x0F => {
-                // LZ77UncompVram — decompression (no-op for now)
-            }
-            0x10 => {
-                // HuffUncomp — Huffman decompress (no-op)
-            }
-            0x11 | 0x12 => {
-                // LZ77UncompWriteRAM — no-op
-            }
-            0x13 => {
-                // CopyRect — rectangle copy (no-op)
-            }
-            0x14 => {
-                // CpuSet — memory fill (no-op)
-            }
-            0x15 => {
-                // CpuFastSet — DMA fill (no-op)
-            }
-            0x20 => {
-                // Mul — 32-bit multiply (r0 = r0 * r1)
-                g_cpu.R[0] = g_cpu.R[0].wrapping_mul(g_cpu.R[1]);
-            }
-            0x21 => {
-                // MulArm — ARM multiply (no-op, same as Mul)
-            }
-            _ => {
-                eprintln!("[swi] SWI {swi_imm:#x} (LLE SVC entry unimplemented) at pc={:#010x}", g_cpu.R[15]);
+            bios_hle::Hle::Unimplemented => {
+                eprintln!(
+                    "[swi] SWI {swi_imm:#x} has no HLE implementation (pc={:#010x}) — ignored",
+                    cpu().R[15]
+                );
             }
         }
     }
@@ -802,12 +425,12 @@ pub extern "C" fn runtime_instruction_run_block_boundary(
     }
 }
 
-/// Per-instruction tick (returns accumulated count)
+/// Per-instruction tick. C: `void (uint32_t cycles, uint64_t* counter, uint32_t remaining_after)`.
+/// The counter protocol (yield accounting) is not modelled; cycles are still accumulated.
 #[no_mangle]
-pub extern "C" fn runtime_instruction_run_tick(cycles: u32) -> u32 {
+pub extern "C" fn runtime_instruction_run_tick(cycles: u32, _counter: *mut u64, _remaining_after: u32) {
     unsafe {
         g_runtime_cycles = g_runtime_cycles.wrapping_add(cycles as u64);
-        g_runtime_cycles as u32
     }
 }
 
@@ -869,21 +492,19 @@ pub extern "C" fn runtime_refill_cycles(cycles: u32) -> u32 {
     cycles + 2 // ARM pipeline refill
 }
 
-/// MSR CPSR — write to CPSR register
+/// MSR CPSR_<fields>: `mask` is the 4-bit fsxc field mask (the corpus passes 9
+/// = flags+control). Swaps banked R13/R14 (and FIQ R8-R12) on mode changes.
 #[no_mangle]
-pub extern "C" fn runtime_msr_cpsr(cpsr: u32) {
-    unsafe {
-        g_cpu.cpsr = cpsr;
-    }
+pub extern "C" fn runtime_msr_cpsr(value: u32, mask: u32) {
+    unsafe { interp::msr_cpsr(cpu(), value, mask) }
 }
 
-/// MSR CPSR with flags mask
+/// MSR CPSR with an explicit bit mask (legacy helper, not in the C header).
 #[no_mangle]
 pub extern "C" fn runtime_msr_cpsr_flags(cpsr: u32, flags: u32) {
     unsafe {
-        let mut c = g_cpu.cpsr;
-        c = (c & !flags) | (cpsr & flags);
-        g_cpu.cpsr = c;
+        let new = (cpu().cpsr & !flags) | (cpsr & flags);
+        interp::set_cpsr_banked(cpu(), new);
     }
 }
 
@@ -893,27 +514,65 @@ pub extern "C" fn runtime_mrs_cpsr() -> u32 {
     unsafe { g_cpu.cpsr }
 }
 
-/// MSR SPSR — write to SPSR register (current mode's bank slot)
+/// MSR SPSR_<fields> for the *current mode's* SPSR slot.
 #[no_mangle]
-pub extern "C" fn runtime_msr_spsr(spsr: u32) {
-    unsafe {
-        g_cpu.banked_spsr[0] = spsr;
-    }
+pub extern "C" fn runtime_msr_spsr(value: u32, mask: u32) {
+    unsafe { interp::msr_spsr(cpu(), value, mask) }
 }
 
-/// MRS SPSR — read from SPSR register
+/// MRS SPSR — current mode's SPSR
 #[no_mangle]
 pub extern "C" fn runtime_mrs_spsr() -> u32 {
-    unsafe { g_cpu.banked_spsr[0] }
+    unsafe { interp::read_spsr(cpu()) }
 }
 
-/// Write user register R0-R15
+/// Write the *User-mode* view of R0-R15 (LDM/STM with S=1, PC absent).
 #[no_mangle]
 pub extern "C" fn runtime_write_user_reg(reg: u32, value: u32) {
     unsafe {
-        if reg < 16 {
-            g_cpu.R[reg as usize] = value;
+        let c = cpu();
+        let mode = c.cpsr & 0x1F;
+        let privileged_bank = mode != 0x10 && mode != 0x1F;
+        match reg {
+            8..=12 if mode == 0x11 => c.r8_12_user[(reg - 8) as usize] = value,
+            13 if privileged_bank => c.banked_sp[0] = value,
+            14 if privileged_bank => c.banked_lr[0] = value,
+            0..=15 => c.R[reg as usize] = value,
+            _ => {}
         }
+    }
+}
+
+/// Read the *User-mode* view of R0-R15.
+#[no_mangle]
+pub extern "C" fn runtime_read_user_reg(reg: u32) -> u32 {
+    unsafe {
+        let c = cpu();
+        let mode = c.cpsr & 0x1F;
+        let privileged_bank = mode != 0x10 && mode != 0x1F;
+        match reg {
+            8..=12 if mode == 0x11 => c.r8_12_user[(reg - 8) as usize],
+            13 if privileged_bank => c.banked_sp[0],
+            14 if privileged_bank => c.banked_lr[0],
+            0..=15 => c.R[reg as usize],
+            _ => 0,
+        }
+    }
+}
+
+/// CPSR <- SPSR (with bank swap). Used by MOVS pc,lr / LDM {..pc}^.
+#[no_mangle]
+pub extern "C" fn runtime_restore_cpsr_from_spsr() {
+    unsafe { interp::restore_cpsr_from_spsr(cpu()) }
+}
+
+/// Exception return: CPSR <- SPSR, then PC <- `new_pc`.
+#[no_mangle]
+pub extern "C" fn runtime_exception_return(new_pc: u32) {
+    unsafe {
+        interp::restore_cpsr_from_spsr(cpu());
+        let thumb = cpu().cpsr & interp::FLAG_T != 0;
+        cpu().R[15] = new_pc & if thumb { !1 } else { !3 };
     }
 }
 
@@ -942,8 +601,12 @@ pub extern "C" fn runtime_native_ram_instruction_matches_masked(
 
 /// ARM immediate decode
 #[no_mangle]
-pub extern "C" fn runtime_native_arm_immediate(instr: u32, imm: u32) -> u32 {
-    ArmCpuState::arm_immediate(instr, imm)
+pub extern "C" fn runtime_native_arm_immediate(pc: u32) -> u32 {
+    // C: uint32_t runtime_native_arm_immediate(uint32_t pc) — rotated 8-bit immediate
+    // (operand2 bits 11:0) of the ARM instruction currently at `pc` (RAM code that the
+    // guest may have rewritten).
+    let enc = bus_read_u32(pc) & 0xFFF;
+    (enc & 0xFF).rotate_right(((enc >> 8) & 0xF) * 2)
 }
 
 /// Idle backedge detection — for fast-forwarding idle loops (C returns void)
@@ -976,7 +639,14 @@ pub extern "C" fn runtime_register_native_mp2k_bindings() {}
 
 /// Register native RAM templates
 #[no_mangle]
-pub extern "C" fn runtime_register_native_ram_templates() {}
+pub extern "C" fn runtime_register_native_ram_templates(
+    _templates: *const core::ffi::c_void,
+    _template_count: u32,
+    _entries: *const core::ffi::c_void,
+    _entry_count: u32,
+) {
+    // RAM templates not modelled: RAM-resident code is interpreted (see docs/LOCAL_AGENT_GUIDE.md §2.5).
+}
 
 // ===== BUS =====
 
@@ -1268,27 +938,52 @@ pub fn dispatch_loop() {
     unsafe {
         loop {
             let pc = g_cpu.R[15];
+
+            // Sentinel: returning from an IRQ-dispatched handler. Restore the
+            // interrupted context (registers, CPSR, PC) and resume the guest.
+            if pc == IRQ_RETURN_STUB {
+                restore_irq_context();
+                continue;
+            }
+
+            // Deliver a pending, unmasked IRQ before the next instruction.
+            if deliver_irq() {
+                continue;
+            }
+
             // Use CPSR T bit (bit 5) for ARM/Thumb mode, not pc & 1.
             // After BX to Thumb code, PC is even but T=1.
             let thumb = (g_cpu.cpsr >> 5) & 1 != 0;
             let addr = pc & !1;
 
+            trace_entry(addr, thumb);
             if let Some(hook) = g_runtime_fn_entry_hook {
                 hook(addr);
             }
 
-            if let Some(func) = crate::dispatch_lookup(addr, thumb) {
+            if let Some((func, is_alias)) = dispatch_lookup_ex(addr, thumb) {
+                // Alias entries point into the middle of a recompiled function:
+                // tell its resume prologue where to continue (see runtime_arm.h
+                // "Mid-function alias resume PC"). Primary entries run from the top.
+                g_runtime_resume_pc = if is_alias { addr } else { 0 };
                 func();
             } else {
-                eprintln!(
-                    "[dispatch miss] pc={:#010x} thumb={} cpsr={:#010x} lr={:#010x} — trying interpreter",
-                    addr, thumb, g_cpu.cpsr, g_cpu.R[14]
-                );
-                runtime_dispatch_miss(pc);
-                break;
+                // RAM-resident code (IWRAM/EWRAM copied at boot) misses the
+                // fixed table. If a native template is registered, run it
+                // instead of interpreting.
+                let hook_handled = crate::g_runtime_ram_dispatch_hook
+                    .map_or(false, |hook| hook(addr, thumb as u32) != 0);
+                if hook_handled {
+                    continue;
+                }
+                if !handle_dispatch_miss(pc) {
+                    break; // interpreter stuck: park so the host can report/continue
+                } else {
+                    continue;
+                }
             }
 
-            if g_runtime_slow_path {
+            if g_runtime_slow_path != 0 {
                 let lr = g_cpu.R[14];
                 if should_return(lr) {
                     cancel_return(lr);
@@ -1304,38 +999,165 @@ pub fn dispatch_loop() {
     }
 }
 
+/// Debug aid: with `MLSS_TRACE_FILE=path` every dispatch-loop entry is appended
+/// as `<pc hex> <thumb>`; `MLSS_TRACE_MAX` (default 200000) caps the line count.
+/// Unbuffered on purpose so the tail survives `panic = "abort"`. Compare against
+/// a reference run with `tools/compare_traces.py`.
+fn trace_entry(addr: u32, thumb: bool) {
+    use std::io::Write;
+    use std::sync::{atomic::{AtomicU64, Ordering}, Mutex, OnceLock};
+    static SINK: OnceLock<Option<(Mutex<std::fs::File>, u64)>> = OnceLock::new();
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let sink = SINK.get_or_init(|| {
+        let path = std::env::var("MLSS_TRACE_FILE").ok()?;
+        let max = std::env::var("MLSS_TRACE_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(200_000);
+        Some((Mutex::new(std::fs::File::create(path).ok()?), max))
+    });
+    if let Some((file, max)) = sink {
+        if COUNT.fetch_add(1, Ordering::Relaxed) < *max {
+            let _ = writeln!(file.lock().unwrap(), "{:08x} {}", addr, thumb as u8);
+        }
+    }
+}
+
 /// Check if we've hit a frame boundary (VBlank wait or similar)
 fn is_frame_boundary() -> bool {
     let pc = unsafe { g_cpu.R[15] };
     matches!(pc & !1, 0x080000C0 | 0x080000F0 | 0x0800010C)
 }
 
-/// Dispatch table lookup using the dispatch table from dispatch-table crate
-pub fn dispatch_lookup(addr: u32, thumb: bool) -> Option<unsafe extern "C" fn()> {
-    use dispatch_table::DISPATCH_TABLE;
+/// `IME && (IE & IF)`: an interrupt is enabled and pending.
+fn irq_pending() -> bool {
+    unsafe {
+        let ime = bus_read_u16(0x0400_0208);
+        let ie = bus_read_u16(0x0400_0200);
+        let ifl = bus_read_u16(0x0400_0202);
+        ime != 0 && (ie & ifl) != 0
+    }
+}
 
+/// Deliver one pending, unmasked IRQ to the guest: enter IRQ mode (saving
+/// CPSR into SPSR_irq, LR = pc+4), push r0-r3/r12/lr onto the IRQ stack, and
+/// jump to the handler installed at 0x03007FFC with LR = the return stub.
+///
+/// Returns `true` when an IRQ was delivered (the caller should restart the
+/// dispatch loop so the handler runs), `false` when nothing to deliver.
+///
+/// NOTE: interrupt *delivery* here is the recomp-runtime side of the GBA IRQ
+/// path modelled in `mlss-gba` (`bus_irq_pending`, `Gba::run_frame`). The
+/// handler's return to `IRQ_RETURN_STUB` is caught by `dispatch_loop`, which
+/// restores the interrupted context via [`restore_irq_context`].
+fn deliver_irq() -> bool {
+    unsafe {
+        if cpu().cpsr & FLAG_I != 0 {
+            return false; // IRQs masked
+        }
+        if !irq_pending() {
+            return false;
+        }
+        let handler = bus_read_u32(bios_hle::IRQ_HANDLER_ADDR);
+        if handler == 0 {
+            return false; // no handler installed yet
+        }
+        let c = cpu();
+        let pc = c.R[15];
+        let ret = pc.wrapping_add(4);
+        // Save CPSR into SPSR_irq (bank slot 2).
+        c.banked_spsr[2] = c.cpsr;
+        // IRQ LR = return address; loaded into R[14] by the bank swap below.
+        c.banked_lr[2] = ret;
+        // Switch to IRQ mode: I=1, T=0, preserve N/Z/C/V and other bits.
+        let new_cpsr = (c.cpsr & !(interp::FLAG_T | 0x1F)) | FLAG_I | 0x12;
+        interp::set_cpsr_banked(c, new_cpsr);
+        // R[13] is now the IRQ stack pointer; R[14] is `ret`.
+        // Push r0-r3, r12, lr(=ret) pre-decremented by 24 (BIOS frame layout).
+        let sp = c.R[13].wrapping_sub(24);
+        bus_write_u32(sp + 0, c.R[0]);
+        bus_write_u32(sp + 4, c.R[1]);
+        bus_write_u32(sp + 8, c.R[2]);
+        bus_write_u32(sp + 12, c.R[3]);
+        bus_write_u32(sp + 16, c.R[12]);
+        bus_write_u32(sp + 20, c.R[14]);
+        c.R[13] = sp;
+        // LR = return stub, PC = handler (honour its Thumb bit).
+        c.R[14] = IRQ_RETURN_STUB;
+        c.R[15] = handler & !1;
+        c.cpsr = (c.cpsr & !interp::FLAG_T) | ((handler & 1) << 5);
+        // Record the pending interrupt in the master-check shadow so that
+        // `IntrWait`/`VBlankIntrWait` can see it and complete.
+        let f = bus_read_u16(bios_hle::BIOS_IF_ADDR);
+        let pending = bus_read_u16(0x0400_0202);
+        bus_write_u16(bios_hle::BIOS_IF_ADDR, f | pending);
+        true
+    }
+}
+
+/// Restore the context of the code interrupted by an IRQ: pop r0-r3/r12, drop
+/// the saved lr, restore CPSR from SPSR_irq (swapping banks back), and set PC
+/// to the interrupted instruction (`lr - 4`, re-executed like real hardware).
+fn restore_irq_context() {
+    unsafe {
+        let c = cpu();
+        let sp = c.R[13];
+        c.R[0] = bus_read_u32(sp + 0);
+        c.R[1] = bus_read_u32(sp + 4);
+        c.R[2] = bus_read_u32(sp + 8);
+        c.R[3] = bus_read_u32(sp + 12);
+        c.R[12] = bus_read_u32(sp + 16);
+        let ret = bus_read_u32(sp + 20);
+        c.R[13] = sp.wrapping_add(24);
+        let s = c.banked_spsr[2];
+        interp::set_cpsr_banked(c, s);
+        c.R[15] = ret.wrapping_sub(4);
+    }
+}
+
+/// Binary search the generated table; returns (index) of the (pc, thumb) entry.
+fn dispatch_index(addr: u32, thumb: bool) -> Option<usize> {
+    use dispatch_table::DISPATCH_TABLE;
     let base = addr & !1u32;
     let thumb_bit = u8::from(thumb);
-
-    let mut lo = 0usize;
-    let mut hi = DISPATCH_TABLE.len();
-
+    let (mut lo, mut hi) = (0usize, DISPATCH_TABLE.len());
     while lo < hi {
         let mid = (lo + hi) / 2;
-        let entry = &DISPATCH_TABLE[mid];
-
-        if entry.pc < base {
+        let e = &DISPATCH_TABLE[mid];
+        if e.pc < base || (e.pc == base && e.thumb < thumb_bit) {
             lo = mid + 1;
-        } else if entry.pc > base {
+        } else if e.pc > base || e.thumb > thumb_bit {
             hi = mid;
-        } else if entry.thumb == thumb_bit {
-            return Some(entry.func);
-        } else if entry.thumb < thumb_bit {
-            lo = mid + 1;
         } else {
-            hi = mid;
+            return Some(mid);
         }
     }
-
     None
+}
+
+/// Per-entry "is this an alias (mid-function) entry" flags.
+///
+/// The generated C table carries this as a third column; the Rust table
+/// dropped it. It is recoverable exactly: the first (lowest-pc) entry of each
+/// (function, thumb) pair is the primary entry, every later one an alias
+/// (verified against `recomp-mlss/generated_c/dispatch_table.c`, 0 mismatches
+/// over 173,484 entries; see tools/verify_alias_flags.py).
+fn alias_flags() -> &'static [bool] {
+    use std::sync::OnceLock;
+    static FLAGS: OnceLock<Vec<bool>> = OnceLock::new();
+    FLAGS.get_or_init(|| {
+        let mut seen = std::collections::HashSet::new();
+        dispatch_table::DISPATCH_TABLE
+            .iter()
+            .map(|e| !seen.insert((e.func as usize, e.thumb)))
+            .collect()
+    })
+}
+
+/// Lookup returning the function and whether the entry is a mid-function alias.
+pub fn dispatch_lookup_ex(addr: u32, thumb: bool) -> Option<(unsafe extern "C" fn(), bool)> {
+    let i = dispatch_index(addr, thumb)?;
+    Some((dispatch_table::DISPATCH_TABLE[i].func, alias_flags()[i]))
+}
+
+/// Dispatch table lookup using the dispatch table from dispatch-table crate
+pub fn dispatch_lookup(addr: u32, thumb: bool) -> Option<unsafe extern "C" fn()> {
+    dispatch_index(addr, thumb).map(|i| dispatch_table::DISPATCH_TABLE[i].func)
 }

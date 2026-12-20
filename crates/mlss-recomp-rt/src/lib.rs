@@ -3,6 +3,8 @@
 //! c2rust-translated MLSS corpus expects.
 
 pub mod cpu;
+pub mod interp;
+pub mod bios_hle;
 pub mod abi;
 pub mod bus;
 pub mod hooks;
@@ -47,7 +49,7 @@ pub static mut g_runtime_native_ram_code_source: Option<extern "C" fn(u32, u32) 
 pub static mut g_runtime_ram_code_view: Option<extern "C" fn(u32, u32, u32) -> u32> = None;
 
 #[no_mangle]
-pub static mut g_runtime_ram_dispatch_hook: Option<extern "C" fn(u32, u32)> = None;
+pub static mut g_runtime_ram_dispatch_hook: Option<extern "C" fn(u32, u32) -> i32> = None;
 
 // Runtime counters
 #[no_mangle]
@@ -57,7 +59,7 @@ pub static mut g_runtime_compiled_guest_instructions: u64 = 0;
 pub static mut g_runtime_cycles: u64 = 0;
 
 #[no_mangle]
-pub static mut g_runtime_slow_path: bool = false;
+pub static mut g_runtime_slow_path: u32 = 0; // C: uint32_t (was `bool`: C writes would overflow into neighbouring statics)
 
 #[no_mangle]
 pub static mut g_runtime_resume_pc: u32 = 0;
@@ -120,6 +122,12 @@ pub static mut g_runtime_swi_hle_hook: Option<extern "C" fn(u32) -> i32> = None;
 
 /// Panic hook for the translated corpus: a codegen gap aborts loudly.
 #[no_mangle]
-pub extern "C" fn runtime_unimplemented_op(pc: u32, op: u32) -> ! {
-    panic!("codegen gap: unimplemented IrOp {op:#x} at pc={pc:#010x}");
+pub extern "C" fn runtime_unimplemented_op(op_name: *const std::os::raw::c_char, pc: u32) -> ! {
+    // C: void runtime_unimplemented_op(const char* op_name, uint32_t pc)
+    let name = if op_name.is_null() {
+        std::borrow::Cow::Borrowed("<null>")
+    } else {
+        unsafe { std::ffi::CStr::from_ptr(op_name) }.to_string_lossy()
+    };
+    panic!("codegen gap: unimplemented op `{name}` at pc={pc:#010x}");
 }

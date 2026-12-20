@@ -9,13 +9,13 @@ use crate::mem::Mem;
 use crate::renderer::ObjLayers;
 use crate::SCREEN_W;
 
-pub fn render_obj_row(mem: &Mem, dispcnt: u16, _mode: u16, y: usize, layers: &mut ObjLayers) {
-    let obj_on = dispcnt & 0x1000 != 0;
-    let objwin_on = dispcnt & 0x8000 != 0;
+pub fn render_obj_row(mem: &Mem, dispcnt: u16, mode: u16, y: usize, layers: &mut ObjLayers) {
+    let obj_on = (dispcnt & 0x1000) != 0;
+    let objwin_on = (dispcnt & 0x8000) != 0;
     if !obj_on && !objwin_on {
         return;
     }
-    let one_dim = dispcnt & 0x0040 != 0; // DISPCNT bit 6: OBJ 1D tile mapping
+    let one_dim = (dispcnt & 0x0040) != 0; // DISPCNT bit 6: OBJ 1D tile mapping
     let mosaic_reg = mem.io16(0x04C);
     let m_h = ((mosaic_reg >> 8) & 0xF) as usize + 1;
     let m_v = ((mosaic_reg >> 12) & 0xF) as usize + 1;
@@ -26,12 +26,15 @@ pub fn render_obj_row(mem: &Mem, dispcnt: u16, _mode: u16, y: usize, layers: &mu
         let a1 = mem.oam16(base + 2);
         let a2 = mem.oam16(base + 4);
 
-        let rot = a0 & 0x0100 != 0;
-        let double = a0 & 0x0200 != 0;
-        if !rot && double {
-            continue; // rot=0, double=1: sprite disabled/hidden
-        }
+        let rot = (a0 & 0x0100) != 0;
+        let double = (a0 & 0x0200) != 0;
+        // Double-size applies to both normal and rotated sprites (bit 9 of
+        // attr0). A normal double-size sprite (rot=0, double=1) is valid —
+        // only prohibited OBJ mode (bits 10-11 = 3) disables the sprite.
         let obj_mode = (a0 >> 10) & 3;
+        if obj_mode == 3 {
+            continue; // Prohibited: sprite disabled/hidden
+        }
         let is_win = obj_mode == 2;
         if is_win {
             if !objwin_on {
@@ -42,22 +45,36 @@ pub fn render_obj_row(mem: &Mem, dispcnt: u16, _mode: u16, y: usize, layers: &mu
         }
 
         let (w, h) = sprite_size(a0 >> 14, (a1 >> 14) & 3);
-        let (bw, bh) = if rot && double { (w * 2, h * 2) } else { (w, h) };
+        let (bw, bh) = if double { (w * 2, h * 2) } else { (w, h) };
 
+        // OBJ Y is 8 bits and wraps modulo 256, so a sprite with y0 near the
+        // bottom of that range (e.g. y0 = 0xF8) is drawn at the top of the
+        // screen too.
         let y0 = (a0 & 0xFF) as usize;
-        if y < y0 || y >= y0 + bh {
+        let py = (y + 256 - y0) & 0xFF;
+        if py >= bh {
             continue;
         }
-        let py = y - y0;
-        let x0 = (a1 & 0x01FF) as i32;
+        // GBA OBJ X is signed 9-bit: 256->-256, ..., 511->-1. Sign-extend so
+        // sprites whose left edge is negative still show their rightmost pixels
+        // entering from the left screen edge.
+        let mut x0 = (a1 & 0x01FF) as i32;
+        if x0 & 0x100 != 0 {
+            x0 -= 0x200;
+        }
 
-        let color_spec = ((a0 >> 13) & 1) as usize;
+        let color_spec = ((a0 >> 13) & 0x7) as usize;
         let bank = ((a2 >> 12) & 0xF) as usize;
         let tile = (a2 & 0x03FF) as usize;
+        // In bitmap modes (3–5) OBJ VRAM starts at 0x14000, so tiles 0-511
+        // are not drawable.
+        if mode >= 3 && tile < 512 {
+            continue;
+        }
         let prio = ((a2 >> 10) & 3) as usize;
-        let hflip = !rot && a1 & 0x1000 != 0;
-        let vflip = !rot && a1 & 0x2000 != 0;
-        let mosaic_en = a0 & 0x1000 != 0;
+        let hflip = !rot && (a1 & 0x1000) != 0;
+        let vflip = !rot && (a1 & 0x2000) != 0;
+        let mosaic_en = (a0 & 0x1000) != 0;
         let semi_sprite = obj_mode == 1;
         let (pa, pb, pc, pd) = if rot {
             affine_params(mem, ((a1 >> 9) & 0x1F) as usize)
@@ -66,11 +83,11 @@ pub fn render_obj_row(mem: &Mem, dispcnt: u16, _mode: u16, y: usize, layers: &mu
         };
 
         for px in 0..bw {
-            // OBJ X coordinates wrap modulo 512 on hardware.
-            let sx = ((x0 + px as i32) & 0x1FF) as usize;
-            if sx >= SCREEN_W {
+            let sx = x0 + px as i32;
+            if sx < 0 || sx >= SCREEN_W as i32 {
                 continue;
             }
+            let sxu = sx as usize;
             // OBJ mosaic quantizes the sprite-local texel grid.
             let (qx, qy) = if mosaic_en {
                 (px - px % m_h, py - py % m_v)
@@ -91,8 +108,8 @@ pub fn render_obj_row(mem: &Mem, dispcnt: u16, _mode: u16, y: usize, layers: &mu
                 }
             } else {
                 Some((
-                    if hflip { w - 1 - qx } else { qx },
-                    if vflip { h - 1 - qy } else { qy },
+                    if hflip { bw - 1 - qx } else { qx },
+                    if vflip { bh - 1 - qy } else { qy },
                 ))
             };
             let (tx, ty) = match tex {
@@ -105,10 +122,10 @@ pub fn render_obj_row(mem: &Mem, dispcnt: u16, _mode: u16, y: usize, layers: &mu
                 None => continue,
             };
             if is_win {
-                layers.win[sx] = true;
-            } else if layers.rows[prio][sx].is_none() {
-                layers.rows[prio][sx] = Some(color);
-                layers.semi[prio][sx] = semi_sprite || semi_texel;
+                layers.win[sxu] = true;
+            } else if layers.rows[prio][sxu].is_none() {
+                layers.rows[prio][sxu] = Some(color);
+                layers.semi[prio][sxu] = semi_sprite || semi_texel;
             }
         }
     }
@@ -188,10 +205,13 @@ fn sample_obj_texel(
             // 8bpp tile sprite (256/1 palette)
             let tc = tx / 8;
             let tr = ty / 8;
+            // The tile number always counts 32-byte blocks, even for 8bpp, where
+            // each tile spans two blocks (hence the *32 base and *64 tile step).
+            // In 2D mapping a tile row is 32 blocks (1024 bytes) apart.
             let addr = if one_dim {
-                tile * 64 + tr * (w / 8) * 64 + tc * 64 + (ty % 8) * 8 + (tx % 8)
+                tile * 32 + tr * (w / 8) * 64 + tc * 64 + (ty % 8) * 8 + (tx % 8)
             } else {
-                ((tile + tc + tr * 16) & 0x3FF) * 64 + (ty % 8) * 8 + (tx % 8)
+                ((tile * 32) + tr * 1024 + tc * 64 + (ty % 8) * 8 + (tx % 8)) & 0x7FFF
             };
             let idx = mem.vram_obj(addr) as usize;
             if idx == 0 {
@@ -209,7 +229,7 @@ fn sample_obj_texel(
             if v == 0 {
                 None
             } else {
-                Some((v & 0x7FFF, v & 0x8000 != 0))
+                Some((v & 0x7FFF, (v & 0x8000) != 0))
             }
         }
         4 | 5 => {

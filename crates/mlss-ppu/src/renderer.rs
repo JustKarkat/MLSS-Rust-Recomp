@@ -95,28 +95,28 @@ impl Renderer {
                         );
                     }
                 }
-                if dispcnt & 0x400 != 0 {
+                if (dispcnt & 0x400) != 0 {
                     bg::render_affine_bg_row(mem, 2, y, aff2, &mosaic, &mut self.bg_rows[2]);
                 }
             }
             2 => {
-                if dispcnt & 0x400 != 0 {
+                if (dispcnt & 0x400) != 0 {
                     bg::render_affine_bg_row(mem, 2, y, aff2, &mosaic, &mut self.bg_rows[2]);
                 }
-                if dispcnt & 0x800 != 0 {
+                if (dispcnt & 0x800) != 0 {
                     bg::render_affine_bg_row(mem, 3, y, aff3, &mosaic, &mut self.bg_rows[3]);
                 }
             }
             3 | 4 | 5 => {
-                if dispcnt & 0x400 != 0 {
-                    let page = dispcnt & 0x0010 != 0;
+                if (dispcnt & 0x400) != 0 {
+                    let page = (dispcnt & 0x0010) != 0;
                     bg::render_bitmap_bg_row(mem, mode, page, y, &mut self.bg_rows[2]);
                 }
             }
             _ => {} // modes 6/7 prohibited: backdrop only
         }
 
-        if dispcnt & 0x1000 != 0 || dispcnt & 0x8000 != 0 {
+        if (dispcnt & 0x1000) != 0 || (dispcnt & 0x8000) != 0 {
             obj::render_obj_row(mem, dispcnt, mode, y, &mut self.obj);
         }
     }
@@ -136,19 +136,19 @@ impl Renderer {
         // Window gating only applies when at least one of the DISPCNT window
         // bits is set; with all of them clear, WINOUT is not applied and the
         // DISPCNT enable bits alone control the layers.
-        let any_window = dispcnt & 0xE000 != 0;
+        let any_window = (dispcnt & 0xE000) != 0;
         let mut win0_cols = [false; SCREEN_W];
         let mut win1_cols = [false; SCREEN_W];
         let mut win0_row = false;
         let mut win1_row = false;
-        if dispcnt & 0x2000 != 0 {
+        if (dispcnt & 0x2000) != 0 {
             let (active, cols) = window_span(mem.io16(0x040), mem.io16(0x044), y);
             if active {
                 win0_row = true;
                 win0_cols = cols;
             }
         }
-        if dispcnt & 0x4000 != 0 {
+        if (dispcnt & 0x4000) != 0 {
             let (active, cols) = window_span(mem.io16(0x042), mem.io16(0x046), y);
             if active {
                 win1_row = true;
@@ -170,7 +170,7 @@ impl Renderer {
                 n += 1;
             }
         }
-        if dispcnt & 0x1000 != 0 {
+        if (dispcnt & 0x1000) != 0 {
             for p in 0..4u8 {
                 order[n] = (p, 0, Layer::Obj(p));
                 n += 1;
@@ -194,7 +194,7 @@ impl Renderer {
                 winin & 0xFF
             } else if win1_row && win1_cols[x] {
                 (winin >> 8) & 0xFF
-            } else if dispcnt & 0x8000 != 0 && self.obj.win[x] {
+            } else if (dispcnt & 0x8000) != 0 && self.obj.win[x] {
                 (winout >> 8) & 0xFF
             } else {
                 winout & 0xFF
@@ -220,7 +220,7 @@ impl Renderer {
             let (top_col, top_layer) = c1.unwrap_or((bd, Layer::Bd));
             let (below_col, below_layer) = c2.unwrap_or((bd, Layer::Bd));
 
-            let effect = if ctrl & 0x20 != 0 {
+            let effect = if (ctrl & 0x20) != 0 {
                 ((bldcnt >> 6) & 3) as u32
             } else {
                 0
@@ -318,7 +318,7 @@ fn layer_passes(layer: Layer, ctrl: u16, dispcnt: u16) -> bool {
     match layer {
         Layer::Bd => true, // backdrop is never window-gated
         Layer::Bg(i) => dispcnt & (0x100 << i) != 0 && ctrl & (1 << i) != 0,
-        Layer::Obj(_) => dispcnt & 0x1000 != 0,
+        Layer::Obj(_) => (dispcnt & 0x1000) != 0,
     }
 }
 

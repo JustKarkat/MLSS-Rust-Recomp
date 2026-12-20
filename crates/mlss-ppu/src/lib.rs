@@ -68,7 +68,7 @@ fn render_frame_inner(
 
     // Degenerate caller buffer: fill what fits, opacity included.
     if frame.len() < SCREEN_W * SCREEN_H * 4 {
-        let blank = dispcnt & 0x80 != 0;
+        let blank = (dispcnt & 0x80) != 0;
         for (i, b) in frame.iter_mut().enumerate() {
             *b = if blank || i % 4 == 3 { 255 } else { 0 };
         }
@@ -76,7 +76,7 @@ fn render_frame_inner(
     }
 
     // Forced blank paints the whole screen white.
-    if dispcnt & 0x80 != 0 {
+    if (dispcnt & 0x80) != 0 {
         for py in 0..SCREEN_H {
             let off = py * SCREEN_W * 4;
             for x in 0..SCREEN_W {
