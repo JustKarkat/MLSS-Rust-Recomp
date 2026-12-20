@@ -28,10 +28,13 @@ pub fn render_obj_row(mem: &Mem, dispcnt: u16, _mode: u16, y: usize, layers: &mu
 
         let rot = (a0 & 0x0100) != 0;
         let double = (a0 & 0x0200) != 0;
-        if !rot && double {
-            continue; // rot=0, double=1: sprite disabled/hidden
-        }
+        // Double-size applies to both normal and rotated sprites (bit 9 of
+        // attr0). A normal double-size sprite (rot=0, double=1) is valid —
+        // only prohibited OBJ mode (bits 10-11 = 3) disables the sprite.
         let obj_mode = (a0 >> 10) & 3;
+        if obj_mode == 3 {
+            continue; // Prohibited: sprite disabled/hidden
+        }
         let is_win = obj_mode == 2;
         if is_win {
             if !objwin_on {
@@ -42,13 +45,17 @@ pub fn render_obj_row(mem: &Mem, dispcnt: u16, _mode: u16, y: usize, layers: &mu
         }
 
         let (w, h) = sprite_size(a0 >> 14, (a1 >> 14) & 3);
-        let (bw, bh) = if rot && double { (w * 2, h * 2) } else { (w, h) };
+        let (bw, bh) = if double { (w * 2, h * 2) } else { (w, h) };
 
-        let y0 = (a0 & 0xFF) as usize;
-        if y < y0 || y >= y0 + bh {
+        let mut y0 = (a0 & 0xFF) as i32;
+        if y0 >= 128 {
+            y0 -= 256; // GBA OBJ Y is signed 8-bit: 128->-128, ..., 255->-1
+        }
+        let yi = y as i32;
+        if yi < y0 || yi >= y0 + bh as i32 {
             continue;
         }
-        let py = y - y0;
+        let py = (yi - y0) as usize;
         let x0 = (a1 & 0x01FF) as usize;
         // GBA clips OBJ X at 256: positions 256-511 place the sprite's left
         // edge entirely off-screen right. Wrapping modulo 512 would cause
