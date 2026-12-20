@@ -5,6 +5,7 @@
 //! (FPS counter) drawn with a baked bitmap font in a second alpha-blended
 //! pass so it does not disturb the GBA frame underneath.
 
+use std::path::Path;
 use std::time::{Duration, Instant};
 use wgpu::util::DeviceExt;
 use bytemuck::{Pod, Zeroable};
@@ -166,6 +167,9 @@ pub struct Renderer {
     fps_frames: u64,
     fps_last: Instant,
     fps_value: u64,
+    /// Most recent GBA frame (RGBA8888, 240x160), kept so a screenshot can be
+    /// written to disk on demand.
+    last_frame: Option<Vec<u8>>,
 }
 
 impl Renderer {
@@ -401,6 +405,7 @@ impl Renderer {
             fps_frames: 0,
             fps_last,
             fps_value: 0,
+            last_frame: None,
         })
     }
 
@@ -635,6 +640,8 @@ impl Renderer {
                     depth_or_array_layers: 1,
                 },
             );
+            // Keep a CPU copy so screenshots can be written on demand.
+            self.last_frame = Some(frame_data.to_vec());
         }
 
         let output = self.surface.get_current_texture()?;
@@ -681,6 +688,14 @@ impl Renderer {
 
         self.queue.submit(std::iter::once(encoder.finish()));
         output.present();
+        Ok(())
+    }
+
+    /// Write the most recent GBA frame (240x160 RGBA8888) to `path` as a PNG.
+    /// Returns an error if no frame has been rendered yet.
+    pub fn screenshot(&self, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+        let data = self.last_frame.as_deref().ok_or("no frame captured yet")?;
+        image::save_buffer(path, data, GBA_W, GBA_H, image::ColorType::Rgba8)?;
         Ok(())
     }
 }

@@ -23,7 +23,7 @@ use mlss_gba::{AudioOutput, Gba, FrameSink, FrameBuffer, Input};
 use mlss_ppu;
 use winit::event_loop::{EventLoop, ActiveEventLoop};
 use winit::window::Window;
-use winit::event::{Event, WindowEvent, KeyEvent};
+use winit::event::{Event, ElementState, WindowEvent, KeyEvent};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::application::ApplicationHandler;
 
@@ -39,6 +39,8 @@ struct App {
     audio: Option<AudioOutput>,
     /// Key events queued by the UI thread; applied only while the guest is parked.
     pending_keys: Vec<KeyEvent>,
+    /// Set when F12 is pressed; causes the next rendered frame to be saved as a PNG.
+    screenshot_pending: bool,
 }
 
 impl App {
@@ -55,6 +57,7 @@ impl App {
             guest: None,
             audio: None,
             pending_keys: Vec::new(),
+            screenshot_pending: false,
         }
     }
 }
@@ -128,6 +131,12 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {
+                // F12 saves a screenshot of the current GBA frame.
+                if event.physical_key == PhysicalKey::Code(KeyCode::F12)
+                    && event.state == ElementState::Pressed
+                {
+                    self.screenshot_pending = true;
+                }
                 // Never touch `gba` while the guest may be running: queue instead.
                 self.pending_keys.push(event);
             }
@@ -160,6 +169,23 @@ impl ApplicationHandler for App {
                             eprintln!("Frame {}: PC={:08X}, Mode={}", self.frame_count, unsafe { g_cpu.R[15] }, mode_str);
                         }
                         guest.resume();
+                    }
+                }
+
+                // Screenshot on demand (F12): save the frame just rendered.
+                if self.screenshot_pending {
+                    self.screenshot_pending = false;
+                    let ts = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+                    let path = std::path::PathBuf::from(format!("mlss-shot-{ts}.png"));
+                    if let Some(renderer) = &mut self.renderer {
+                        if let Err(e) = renderer.screenshot(&path) {
+                            eprintln!("screenshot {} failed: {e}", path.display());
+                        } else {
+                            eprintln!("screenshot saved to {}", path.display());
+                        }
                     }
                 }
 
