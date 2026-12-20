@@ -56,15 +56,15 @@ pub fn render_obj_row(mem: &Mem, dispcnt: u16, _mode: u16, y: usize, layers: &mu
             continue;
         }
         let py = (yi - y0) as usize;
-        let x0 = (a1 & 0x01FF) as usize;
-        // GBA clips OBJ X at 256: positions 256-511 place the sprite's left
-        // edge entirely off-screen right. Wrapping modulo 512 would cause
-        // off-screen-right sprites to partially reappear on the left edge.
-        if x0 >= SCREEN_W {
-            continue;
+        // GBA OBJ X is signed 9-bit: 256->-256, ..., 511->-1. Sign-extend so
+        // sprites whose left edge is negative still show their rightmost pixels
+        // entering from the left screen edge.
+        let mut x0 = (a1 & 0x01FF) as i32;
+        if x0 & 0x100 != 0 {
+            x0 -= 0x200;
         }
 
-        let color_spec = ((a0 >> 13) & 1) as usize;
+        let color_spec = ((a0 >> 13) & 0x7) as usize;
         let bank = ((a2 >> 12) & 0xF) as usize;
         let tile = (a2 & 0x03FF) as usize;
         let prio = ((a2 >> 10) & 3) as usize;
@@ -79,10 +79,11 @@ pub fn render_obj_row(mem: &Mem, dispcnt: u16, _mode: u16, y: usize, layers: &mu
         };
 
         for px in 0..bw {
-            let sx = x0 + px;
-            if sx >= SCREEN_W {
+            let sx = x0 + px as i32;
+            if sx < 0 || sx >= SCREEN_W as i32 {
                 continue;
             }
+            let sxu = sx as usize;
             // OBJ mosaic quantizes the sprite-local texel grid.
             let (qx, qy) = if mosaic_en {
                 (px - px % m_h, py - py % m_v)
@@ -117,10 +118,10 @@ pub fn render_obj_row(mem: &Mem, dispcnt: u16, _mode: u16, y: usize, layers: &mu
                 None => continue,
             };
             if is_win {
-                layers.win[sx] = true;
-            } else if layers.rows[prio][sx].is_none() {
-                layers.rows[prio][sx] = Some(color);
-                layers.semi[prio][sx] = semi_sprite || semi_texel;
+                layers.win[sxu] = true;
+            } else if layers.rows[prio][sxu].is_none() {
+                layers.rows[prio][sxu] = Some(color);
+                layers.semi[prio][sxu] = semi_sprite || semi_texel;
             }
         }
     }
