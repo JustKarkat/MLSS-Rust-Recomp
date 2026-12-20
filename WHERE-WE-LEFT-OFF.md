@@ -1,5 +1,12 @@
 # MLSS-Rust-Recomp — Where We Left Off
 
+> **UPDATE (latest session): read `docs/LOCAL_AGENT_GUIDE.md` first.** The interpreter fallback is now a complete,
+> Unicorn-verified ARMv4T implementation (`interp.rs`), BIOS HLE has correct SWI numbers (`bios_hle.rs`), mid-function
+> dispatch aliases and the MSR ABI are fixed, and `tools/` has ROM-side diagnostics. The "Thumb interpreter stuck"
+> items below are obsolete; remaining priorities (IRQ delivery, alias-resume verification, player compile check)
+> are listed in the guide.
+
+
 **Date:** 2026-12-18
 **Goal:** Native Rust recompilation of Mario & Luigi: Superstar Saga (GBA) running via wgpu rendering + RUSST-LAUNCHER GUI. No emulation; GBA ROM code translated to Rust via c2rust and runs natively.
 

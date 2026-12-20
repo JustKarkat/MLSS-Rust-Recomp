@@ -89,3 +89,8 @@ Or place `mlss.gba` in the same directory as the binary and run:
 This project is for educational and preservation purposes. You must own a legal copy of Mario & Luigi: Superstar Saga to use the ROM with this recompilation.
 
 No Nintendo code, assets, or ROM images are included in this repository.
+
+## Developer tooling
+
+ROM-free self-test: `bash tools/selftest.sh`. ROM-side diagnostics (disassembly, miss-log analysis, reference traces) and the
+contributor guide are in [`docs/LOCAL_AGENT_GUIDE.md`](docs/LOCAL_AGENT_GUIDE.md).

@@ -11,3 +11,4 @@
 /.ref/
 # local config
 *.toml.local
+__pycache__/
