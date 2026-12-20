@@ -65,7 +65,7 @@ impl AffineState {
 #[inline]
 fn wrap28(v: i32) -> i32 {
     let v = v & 0x0FFF_FFFF;
-    if v & 0x0800_0000 != 0 {
+    if (v & 0x0800_0000) != 0 {
         v | !0x0FFF_FFFF
     } else {
         v
@@ -87,8 +87,8 @@ pub fn render_text_bg_row(
     bg1_hofs_override: Option<u16>,
 ) {
     let cnt = mem.io16(0x008 + bg * 2);
-    let eight = cnt & 0x0080 != 0;
-    let mosaic_en = cnt & 0x0040 != 0;
+    let eight = (cnt & 0x0080) != 0;
+    let mosaic_en = (cnt & 0x0040) != 0;
     let char_base = (((cnt & 0x000C) >> 2) as usize) * 0x4000; // bits 2-3, 16KiB blocks
     let screen_base = (((cnt >> 8) & 0x1F) as usize) << 11; // bits 8-12, *2KiB
     let (mw, mh) = match (cnt >> 14) & 3 {
@@ -117,10 +117,10 @@ pub fn render_text_bg_row(
         let tile = se & 0x3FF;
         let mut px = sx & 7;
         let mut py = sy & 7;
-        if se & 0x0400 != 0 {
+        if (se & 0x0400) != 0 {
             px = 7 - px;
         }
-        if se & 0x0800 != 0 {
+        if (se & 0x0800) != 0 {
             py = 7 - py;
         }
         let bank = (se >> 12) & 0xF;
@@ -159,8 +159,8 @@ pub fn render_affine_bg_row(
     let char_base = (((cnt & 0x003C) >> 2) as usize) * 0x4000; // bits 2-5, 16KiB blocks
     let screen_base = (((cnt >> 8) & 0x1F) as usize) << 11; // bits 8-12, *2KiB
     let dim = 128usize << ((cnt >> 14) & 3); // bits 14-15: 128/256/512/1024
-    let wrap = cnt & 0x2000 != 0;
-    let mosaic_en = cnt & 0x0010 != 0; // BGCNT bit 4 (shared with char base)
+    let wrap = (cnt & 0x2000) != 0;
+    let mosaic_en = (cnt & 0x0010) != 0; // BGCNT bit 4 (shared with char base)
 
     for x in 0..SCREEN_W {
         let qx = if mosaic_en { x - x % mosaic.h } else { x };

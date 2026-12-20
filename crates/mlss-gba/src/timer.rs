@@ -39,11 +39,11 @@ impl Timers {
 
     /// CNT_H write: a rising enable edge loads the counter from the latch.
     pub fn write_control(&mut self, n: usize, old: u16, new: u16) {
-        if old & 0x80 == 0 && new & 0x80 != 0 {
+        if (old & 0x80) == 0 && (new & 0x80) != 0 {
             self.counter[n] = self.reload[n];
             self.sub[n] = 0;
         }
-        if old & 0x80 != 0 && new & 0x80 == 0 {
+        if (old & 0x80) != 0 && (new & 0x80) == 0 {
             self.sub[n] = 0;
         }
     }
@@ -56,7 +56,7 @@ impl Timers {
             if ctl & 0x80 == 0 {
                 continue;
             }
-            if ctl & 0x04 != 0 {
+            if (ctl & 0x04) != 0 {
                 // Cascade: counts overflows of the previous timer.
                 if n > 0 && self.overflowed[n - 1] {
                     self.overflowed[n] = self.tick(n, io, 1);

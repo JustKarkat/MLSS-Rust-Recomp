@@ -10,12 +10,12 @@ use crate::renderer::ObjLayers;
 use crate::SCREEN_W;
 
 pub fn render_obj_row(mem: &Mem, dispcnt: u16, _mode: u16, y: usize, layers: &mut ObjLayers) {
-    let obj_on = dispcnt & 0x1000 != 0;
-    let objwin_on = dispcnt & 0x8000 != 0;
+    let obj_on = (dispcnt & 0x1000) != 0;
+    let objwin_on = (dispcnt & 0x8000) != 0;
     if !obj_on && !objwin_on {
         return;
     }
-    let one_dim = dispcnt & 0x0040 != 0; // DISPCNT bit 6: OBJ 1D tile mapping
+    let one_dim = (dispcnt & 0x0040) != 0; // DISPCNT bit 6: OBJ 1D tile mapping
     let mosaic_reg = mem.io16(0x04C);
     let m_h = ((mosaic_reg >> 8) & 0xF) as usize + 1;
     let m_v = ((mosaic_reg >> 12) & 0xF) as usize + 1;
@@ -26,8 +26,8 @@ pub fn render_obj_row(mem: &Mem, dispcnt: u16, _mode: u16, y: usize, layers: &mu
         let a1 = mem.oam16(base + 2);
         let a2 = mem.oam16(base + 4);
 
-        let rot = a0 & 0x0100 != 0;
-        let double = a0 & 0x0200 != 0;
+        let rot = (a0 & 0x0100) != 0;
+        let double = (a0 & 0x0200) != 0;
         if !rot && double {
             continue; // rot=0, double=1: sprite disabled/hidden
         }
@@ -55,9 +55,9 @@ pub fn render_obj_row(mem: &Mem, dispcnt: u16, _mode: u16, y: usize, layers: &mu
         let bank = ((a2 >> 12) & 0xF) as usize;
         let tile = (a2 & 0x03FF) as usize;
         let prio = ((a2 >> 10) & 3) as usize;
-        let hflip = !rot && a1 & 0x1000 != 0;
-        let vflip = !rot && a1 & 0x2000 != 0;
-        let mosaic_en = a0 & 0x1000 != 0;
+        let hflip = !rot && (a1 & 0x1000) != 0;
+        let vflip = !rot && (a1 & 0x2000) != 0;
+        let mosaic_en = (a0 & 0x1000) != 0;
         let semi_sprite = obj_mode == 1;
         let (pa, pb, pc, pd) = if rot {
             affine_params(mem, ((a1 >> 9) & 0x1F) as usize)
@@ -209,7 +209,7 @@ fn sample_obj_texel(
             if v == 0 {
                 None
             } else {
-                Some((v & 0x7FFF, v & 0x8000 != 0))
+                Some((v & 0x7FFF, (v & 0x8000) != 0))
             }
         }
         4 | 5 => {

@@ -75,7 +75,7 @@ pub fn transfer_channel(gba: &mut crate::Gba, n: usize) {
             "[DMA3] unexpected eeprom burst src={src:08X} dst={dst:08X} count={count} ctl={ctl:04X}"
         );
     }
-    let word = ctl & 0x0400 != 0;
+    let word = (ctl & 0x0400) != 0;
     let unit: u32 = if word { 4 } else { 2 };
     let size = if word { Size::Word } else { Size::Half };
     let fixed_src = (ctl >> 7) & 1 != 0;
@@ -105,7 +105,7 @@ pub fn transfer_channel(gba: &mut crate::Gba, n: usize) {
     // The enable bit clears on completion unless the channel repeats, so
     // busy-wait loops like `DmaCopy32`'s `while (DMA3CNT_H & 0x8000)` see the
     // transfer finish. Repeat keeps the channel armed for its next trigger.
-    let repeat = ctl & 0x0200 != 0;
+    let repeat = (ctl & 0x0200) != 0;
     let timing = (ctl >> 12) & 3;
     if timing == 0 || !repeat {
         let ctl = gba.io.dma_ctl(n);

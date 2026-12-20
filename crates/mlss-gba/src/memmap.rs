@@ -284,7 +284,7 @@ fn write_io(g: &mut crate::Gba, off: u32, size: Size, value: u32) {
         0x004..=0x005 => {} // DISPSTAT written by software; fine
         0x100 | 0x104 | 0x108 | 0x10C => {
             let n = (off - 0x100) / 4;
-            let enabled = g.io.tm_cnt_h(n) & 0x80 != 0;
+            let enabled = (g.io.tm_cnt_h(n) & 0x80) != 0;
             g.timers.write_reload(n, value as u16, enabled);
             // A word write carries the control half too: apply the enable
             // edge so timers started with `TMxCNT = reload | ctrl << 16`
@@ -331,7 +331,7 @@ fn write_io(g: &mut crate::Gba, off: u32, size: Size, value: u32) {
         }
         0x301 => {
             // HALTCNT: 0x80 = stop, 0 = halt
-            if value & 0x80 != 0 {
+            if (value & 0x80) != 0 {
                 g.stopped = true;
             } else {
                 g.halted = true;

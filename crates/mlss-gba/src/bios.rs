@@ -377,7 +377,7 @@ impl Bios {
         let config = gba.read((pu + 8) as u32, Size::Half) as u16;
         let src_bits = (config & 0xF) as u32;
         let zero_bits = ((config >> 4) & 0xF) as u32;
-        let word_writes = config & 0x0100 != 0;
+        let word_writes = (config & 0x0100) != 0;
 
         let mut sp = src + 4;
         let mut dp = dst;

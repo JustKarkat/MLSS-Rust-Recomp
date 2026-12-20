@@ -39,7 +39,7 @@ struct App {
     audio: Option<AudioOutput>,
     /// Key events queued by the UI thread; applied only while the guest is parked.
     pending_keys: Vec<KeyEvent>,
-    /// Set when F12 is pressed; causes the next rendered frame to be saved as a PNG.
+    /// Set when P is pressed; causes the next rendered frame to be saved as a PNG.
     screenshot_pending: bool,
 }
 
