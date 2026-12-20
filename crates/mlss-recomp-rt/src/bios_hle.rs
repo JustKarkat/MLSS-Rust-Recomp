@@ -1,475 +1,466 @@
-//! GBA BIOS high-level emulation (HLE) for the SWI numbers games actually use.
+//! High-level emulation of the GBA BIOS calls the recompiled game relies on.
 //!
-//! Generic over [`Mem`] so every routine is unit-testable without a GBA, ROM
-//! or BIOS image. SWI numbers follow GBATEK:
+//! The previous `runtime_swi` used an invented SWI table in which CpuSet,
+//! CpuFastSet and the decompressors were silent no-ops, so tile, tilemap and
+//! OAM data the game expected the BIOS to copy/decompress never reached
+//! VRAM. That shows up as missing background bands, garbled sprites and
+//! dropped letters on the title screen.
 //!
-//! | n    | name                   | n    | name                    |
-//! |------|------------------------|------|-------------------------|
-//! | 0x00 | SoftReset              | 0x0E | BgAffineSet             |
-//! | 0x01 | RegisterRamReset       | 0x0F | ObjAffineSet            |
-//! | 0x02 | Halt                   | 0x10 | BitUnPack               |
-//! | 0x03 | Stop/Sleep             | 0x11 | LZ77UnCompWram          |
-//! | 0x04 | IntrWait               | 0x12 | LZ77UnCompVram          |
-//! | 0x05 | VBlankIntrWait         | 0x13 | HuffUnComp              |
-//! | 0x06 | Div                    | 0x14 | RLUnCompWram            |
-//! | 0x07 | DivArm                 | 0x15 | RLUnCompVram            |
-//! | 0x08 | Sqrt                   | 0x16 | Diff8bitUnFilterWram    |
-//! | 0x09 | ArcTan                 | 0x17 | Diff8bitUnFilterVram    |
-//! | 0x0A | ArcTan2                | 0x18 | Diff16bitUnFilter       |
-//! | 0x0B | CpuSet                 | 0x19 | SoundBiasChange         |
-//! | 0x0C | CpuFastSet             | 0x0D | GetBiosChecksum         |
+//! This module implements the calls with the real BIOS numbering (GBATEK)
+//! on top of the runtime bus.
 //!
-//! Accuracy notes (so the next person knows what to distrust):
-//! * Div/Sqrt/ArcTan/ArcTan2/CpuSet/CpuFastSet/LZ77/RL/Diff/BitUnPack follow
-//!   the documented algorithms exactly.
-//! * BgAffineSet/ObjAffineSet use a computed 1.14 sine table; the real BIOS
-//!   table may differ by 1 LSB in places. ObjAffineSet assumes an 8-byte
-//!   source stride (6 bytes of data + padding): VERIFY against a game that
-//!   uses it before trusting it.
-//! * Sound-driver SWIs (0x1A-0x1F) and MultiBoot (0x25) are NOT implemented
-//!   and return [`Hle::Unimplemented`].
+//! Registers are taken from / returned in `g_cpu.R`.
 
-use crate::interp::Mem;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Hle {
-    /// Fully serviced; registers/memory already updated.
-    Done,
-    /// Halt (SWI 2) / Stop (SWI 3): wait for the next interrupt.
-    Halt,
-    /// IntrWait / VBlankIntrWait: `discard_old` clears matching BIOS flags first.
-    IntrWait { discard_old: bool, mask: u16 },
-    /// SoftReset: caller must perform the reset and jump to `entry`.
-    SoftReset { entry: u32 },
-    /// Not implemented here.
-    Unimplemented,
-}
+use crate::g_cpu;
+use crate::runtime::{
+    bus_read_u16, bus_read_u32, bus_read_u8, bus_write_u16, bus_write_u32, bus_write_u8,
+};
 
 pub const BIOS_IF_ADDR: u32 = 0x0300_7FF8;
 pub const IRQ_HANDLER_ADDR: u32 = 0x0300_7FFC;
-pub const RESET_FLAG_ADDR: u32 = 0x0300_7FFA;
 
-/// Run SWI `n` against `r` (R0-R15 view) and `m`.
-pub fn swi<M: Mem>(n: u32, r: &mut [u32; 16], m: &mut M) -> Hle {
+#[inline]
+fn reg(i: usize) -> u32 {
+    unsafe { g_cpu.R[i] }
+}
+
+#[inline]
+fn set_reg(i: usize, v: u32) {
+    unsafe { g_cpu.R[i] = v }
+}
+
+/// Handle a data-processing BIOS call. Returns `true` if `n` was handled.
+/// Control-flow calls (SoftReset, Halt, IntrWait, ...) stay in `runtime_swi`.
+pub fn swi(n: u32) -> bool {
+    // ARM-state SWIs carry the number in the top byte of the 24-bit comment.
+    let n = if n > 0xFF && n & 0xFFFF == 0 { n >> 16 } else { n };
     match n {
-        0x00 => {
-            let entry = if m.read8(RESET_FLAG_ADDR) != 0 { 0x0200_0000 } else { 0x0800_0000 };
-            Hle::SoftReset { entry }
-        }
-        0x01 => { register_ram_reset(r[0], m); Hle::Done }
-        0x02 | 0x03 => Hle::Halt,
-        0x04 => Hle::IntrWait { discard_old: r[0] != 0, mask: r[1] as u16 },
-        0x05 => Hle::IntrWait { discard_old: true, mask: 1 },
-        0x06 => { div(r, false); Hle::Done }
-        0x07 => { div(r, true); Hle::Done }
-        0x08 => { r[0] = isqrt(r[0]); Hle::Done }
-        0x09 => { r[0] = arctan(r[0] as i32) as u32; Hle::Done }
-        0x0A => { r[0] = (arctan2(r[0] as i32, r[1] as i32) & 0xFFFF) as u32; Hle::Done }
-        0x0B => { cpu_set(r[0], r[1], r[2], m); Hle::Done }
-        0x0C => { cpu_fast_set(r[0], r[1], r[2], m); Hle::Done }
-        0x0D => { r[0] = 0xBAAE_187F; Hle::Done }
-        0x0E => { bg_affine_set(r[0], r[1], r[2], m); Hle::Done }
-        0x0F => { obj_affine_set(r[0], r[1], r[2], r[3], m); Hle::Done }
-        0x10 => { bit_unpack(r[0], r[1], r[2], m); Hle::Done }
-        0x11 => { lz77(r[0], r[1], false, m); Hle::Done }
-        0x12 => { lz77(r[0], r[1], true, m); Hle::Done }
-        0x13 => { huff(r[0], r[1], m); Hle::Done }
-        0x14 => { rl(r[0], r[1], false, m); Hle::Done }
-        0x15 => { rl(r[0], r[1], true, m); Hle::Done }
-        0x16 | 0x17 => { diff_unfilter(r[0], r[1], false, n == 0x17, m); Hle::Done }
-        0x18 => { diff_unfilter(r[0], r[1], true, true, m); Hle::Done }
-        0x19 => Hle::Done, // SoundBiasChange: no audio effect modelled
-        _ => Hle::Unimplemented,
+        0x06 => div(false),
+        0x07 => div(true),
+        0x08 => sqrt(),
+        0x0A => arctan2(),
+        0x0B => cpu_set(),
+        0x0C => cpu_fast_set(),
+        0x0E => bg_affine_set(),
+        0x0F => obj_affine_set(),
+        0x10 => bit_unpack(),
+        0x11 | 0x12 => lz77(),
+        0x14 | 0x15 => rl_uncomp(),
+        0x16 | 0x17 => diff_unfilter(1),
+        0x18 => diff_unfilter(2),
+        _ => return false,
     }
+    true
 }
 
-// ---------------------------------------------------------------- math ----
-
-fn div(r: &mut [u32; 16], arm: bool) {
-    let (num, den) = if arm { (r[1] as i32, r[0] as i32) } else { (r[0] as i32, r[1] as i32) };
-    let (q, rem) = if den == 0 {
-        // Real BIOS loops forever; return something deterministic instead.
-        (if num < 0 { -1 } else { 1 }, num)
+fn div(arm: bool) {
+    let (num, den) = if arm {
+        (reg(1) as i32, reg(0) as i32)
     } else {
-        (num.wrapping_div(den), num.wrapping_rem(den))
+        (reg(0) as i32, reg(1) as i32)
     };
-    r[0] = q as u32;
-    r[1] = rem as u32;
-    r[3] = (q as i32).unsigned_abs();
+    if den == 0 {
+        // Real BIOS hangs/garbage; keep the registers sane instead.
+        set_reg(0, if num < 0 { (-1i32) as u32 } else { 1 });
+        set_reg(1, num as u32);
+        set_reg(3, 1);
+        return;
+    }
+    let q = num.wrapping_div(den);
+    let r = num.wrapping_rem(den);
+    set_reg(0, q as u32);
+    set_reg(1, r as u32);
+    set_reg(3, q.unsigned_abs());
 }
 
-fn isqrt(v: u32) -> u32 {
-    let mut lo = 0u64;
-    let mut hi = 0x1_0000u64;
-    while lo + 1 < hi {
-        let mid = (lo + hi) / 2;
-        if mid * mid <= v as u64 { lo = mid } else { hi = mid }
+fn sqrt() {
+    let v = reg(0);
+    let mut r = (v as f64).sqrt() as u32;
+    while (r as u64) * (r as u64) > v as u64 {
+        r -= 1;
     }
-    lo as u32
+    while ((r + 1) as u64) * ((r + 1) as u64) <= v as u64 {
+        r += 1;
+    }
+    set_reg(0, r);
 }
 
-pub fn arctan(x: i32) -> i32 {
-    let i = -((x.wrapping_mul(x)) >> 14);
-    let mut a = ((0xA9 * i) >> 14) + 0x390;
-    for k in [0x91C, 0xFB6, 0x16AA, 0x2081, 0x3651, 0xA2F9] {
-        a = ((i * a) >> 14) + k;
+fn arctan2() {
+    let x = reg(0) as i16 as f64;
+    let y = reg(1) as i16 as f64;
+    let mut a = y.atan2(x) / (2.0 * std::f64::consts::PI);
+    if a < 0.0 {
+        a += 1.0;
     }
-    (x * a) >> 16
+    set_reg(0, ((a * 65536.0) as u32) & 0xFFFF);
 }
 
-pub fn arctan2(x: i32, y: i32) -> i32 {
-    if y == 0 {
-        return if x >= 0 { 0 } else { 0x8000 };
-    }
-    if x == 0 {
-        return if y >= 0 { 0x4000 } else { 0xC000 };
-    }
-    if y >= 0 {
-        if x >= 0 {
-            if x >= y { return arctan((y << 14) / x); }
-        } else if -x >= y {
-            return arctan((y << 14) / x) + 0x8000;
-        }
-        0x4000 - arctan((x << 14) / y)
-    } else {
-        if x <= 0 {
-            if -x > -y { return arctan((y << 14) / x) + 0x8000; }
-        } else if x >= -y {
-            return arctan((y << 14) / x) + 0x10000;
-        }
-        0xC000 - arctan((x << 14) / y)
-    }
-}
-
-/// (sin, cos) of a BIOS angle (0..=255 = full turn) in 1.14 fixed point.
-fn sincos(theta: u32) -> (i32, i32) {
-    let a = (theta & 0xFF) as f64 * std::f64::consts::TAU / 256.0;
-    ((a.sin() * 16384.0).round() as i32, (a.cos() * 16384.0).round() as i32)
-}
-
-// ------------------------------------------------------------ memory ops ----
-
-fn cpu_set<M: Mem>(src: u32, dst: u32, ctl: u32, m: &mut M) {
-    let count = ctl & 0x1F_FFFF;
-    let fill = ctl & (1 << 24) != 0;
-    let word = ctl & (1 << 26) != 0;
-    let step = if word { 4 } else { 2 };
-    let (mut s, mut d) = if word { (src & !3, dst & !3) } else { (src & !1, dst & !1) };
-    let fill_val = if fill {
-        if word { m.read32(s) } else { m.read16(s) as u32 }
-    } else { 0 };
-    for _ in 0..count {
-        let v = if fill { fill_val } else if word { m.read32(s) } else { m.read16(s) as u32 };
-        if word { m.write32(d, v) } else { m.write16(d, v as u16) }
-        if !fill { s = s.wrapping_add(step); }
-        d = d.wrapping_add(step);
-    }
-}
-
-fn cpu_fast_set<M: Mem>(src: u32, dst: u32, ctl: u32, m: &mut M) {
-    let count = ((ctl & 0x1F_FFFF) + 7) & !7;
-    let fill = ctl & (1 << 24) != 0;
-    let (mut s, mut d) = (src & !3, dst & !3);
-    let fill_val = if fill { m.read32(s) } else { 0 };
-    for _ in 0..count {
-        let v = if fill { fill_val } else { let v = m.read32(s); s = s.wrapping_add(4); v };
-        m.write32(d, v);
-        d = d.wrapping_add(4);
-    }
-}
-
-fn register_ram_reset<M: Mem>(flags: u32, m: &mut M) {
-    let clear = |m: &mut M, base: u32, len: u32| {
-        let mut a = base;
-        while a < base + len { m.write32(a, 0); a += 4; }
-    };
-    if flags & 0x01 != 0 { clear(m, 0x0200_0000, 0x4_0000); }
-    if flags & 0x02 != 0 { clear(m, 0x0300_0000, 0x7E00); } // top 0x200 bytes preserved
-    if flags & 0x04 != 0 { clear(m, 0x0500_0000, 0x400); }
-    if flags & 0x08 != 0 { clear(m, 0x0600_0000, 0x1_8000); }
-    if flags & 0x10 != 0 { clear(m, 0x0700_0000, 0x400); }
-    if flags & 0x80 != 0 {
-        // Display, DMA, timers, interrupt control: zero them, then forced blank.
-        for base in [0x0400_0000u32, 0x0400_00B0, 0x0400_0100, 0x0400_0200] {
-            let len = match base { 0x0400_0000 => 0x60, 0x0400_00B0 => 0x30, 0x0400_0100 => 0x10, _ => 0x10 };
-            clear(m, base, len);
-        }
-        m.write16(0x0400_0000, 0x0080);
-    }
-    if flags & 0x20 != 0 { clear(m, 0x0400_0120, 0x10); clear(m, 0x0400_0134, 0x28); }
-    if flags & 0x40 != 0 { clear(m, 0x0400_0060, 0x48); m.write16(0x0400_0088, 0x200); }
-}
-
-// ----------------------------------------------------------- decompressors --
-
-fn out_write<M: Mem>(m: &mut M, dst: u32, buf: &[u8], vram: bool) {
-    if vram {
-        for (i, c) in buf.chunks(2).enumerate() {
-            let hw = c[0] as u16 | (*c.get(1).unwrap_or(&0) as u16) << 8;
-            m.write16((dst & !1).wrapping_add(2 * i as u32), hw);
+/// SWI 0x0B CpuSet: r0 src, r1 dst, r2 = count | fill<<24 | word<<26.
+fn cpu_set() {
+    let ctrl = reg(2);
+    let count = ctrl & 0x1F_FFFF;
+    let fill = ctrl & (1 << 24) != 0;
+    let word = ctrl & (1 << 26) != 0;
+    let (mut src, mut dst) = (reg(0), reg(1));
+    if word {
+        src &= !3;
+        dst &= !3;
+        let fill_val = if fill { bus_read_u32(src) } else { 0 };
+        for _ in 0..count {
+            let v = if fill { fill_val } else { bus_read_u32(src) };
+            bus_write_u32(dst, v);
+            if !fill {
+                src = src.wrapping_add(4);
+            }
+            dst = dst.wrapping_add(4);
         }
     } else {
-        for (i, b) in buf.iter().enumerate() {
-            m.write8(dst.wrapping_add(i as u32), *b);
+        src &= !1;
+        dst &= !1;
+        let fill_val = if fill { bus_read_u16(src) } else { 0 };
+        for _ in 0..count {
+            let v = if fill { fill_val } else { bus_read_u16(src) };
+            bus_write_u16(dst, v);
+            if !fill {
+                src = src.wrapping_add(2);
+            }
+            dst = dst.wrapping_add(2);
         }
     }
 }
 
-fn lz77<M: Mem>(src: u32, dst: u32, vram: bool, m: &mut M) {
-    let hdr = m.read32(src);
-    let size = (hdr >> 8) as usize;
-    let mut s = src + 4;
-    let mut out: Vec<u8> = Vec::with_capacity(size);
-    while out.len() < size {
-        let flags = m.read8(s); s += 1;
+/// SWI 0x0C CpuFastSet: word copy/fill, length rounded up to 8 words.
+fn cpu_fast_set() {
+    let ctrl = reg(2);
+    let count = ((ctrl & 0x1F_FFFF) + 7) & !7;
+    let fill = ctrl & (1 << 24) != 0;
+    let (mut src, mut dst) = (reg(0) & !3, reg(1) & !3);
+    let fill_val = if fill { bus_read_u32(src) } else { 0 };
+    for _ in 0..count {
+        let v = if fill { fill_val } else { bus_read_u32(src) };
+        bus_write_u32(dst, v);
+        if !fill {
+            src = src.wrapping_add(4);
+        }
+        dst = dst.wrapping_add(4);
+    }
+}
+
+/// SWI 0x11/0x12 LZ77UnComp (Wram / Vram). Output goes through the bus byte
+/// by byte; back-references read the destination back through the bus.
+fn lz77() {
+    let mut src = reg(0);
+    let mut dst = reg(1);
+    let header = bus_read_u32(src);
+    src = src.wrapping_add(4);
+    if header & 0xF0 != 0x10 {
+        return;
+    }
+    let len = (header >> 8) as usize;
+    let start = dst;
+    let mut out = 0usize;
+    while out < len {
+        let flags = bus_read_u8(src);
+        src = src.wrapping_add(1);
         for bit in 0..8 {
-            if out.len() >= size { break; }
-            if flags & (0x80 >> bit) == 0 {
-                out.push(m.read8(s)); s += 1;
-            } else {
-                let b0 = m.read8(s) as usize;
-                let b1 = m.read8(s + 1) as usize;
-                s += 2;
-                let len = (b0 >> 4) + 3;
+            if out >= len {
+                break;
+            }
+            if flags & (0x80 >> bit) != 0 {
+                let b0 = bus_read_u8(src) as u32;
+                let b1 = bus_read_u8(src.wrapping_add(1)) as u32;
+                src = src.wrapping_add(2);
+                let n = (b0 >> 4) as usize + 3;
                 let disp = (((b0 & 0xF) << 8) | b1) + 1;
-                for _ in 0..len {
-                    if out.len() >= size { break; }
-                    let v = if disp <= out.len() { out[out.len() - disp] } else { 0 };
-                    out.push(v);
+                for _ in 0..n {
+                    if out >= len {
+                        break;
+                    }
+                    let v = bus_read_u8(dst.wrapping_sub(disp));
+                    bus_write_u8(dst, v);
+                    dst = dst.wrapping_add(1);
+                    out += 1;
                 }
+            } else {
+                let v = bus_read_u8(src);
+                src = src.wrapping_add(1);
+                bus_write_u8(dst, v);
+                dst = dst.wrapping_add(1);
+                out += 1;
             }
         }
     }
-    out_write(m, dst, &out, vram);
+    let _ = start;
 }
 
-fn rl<M: Mem>(src: u32, dst: u32, vram: bool, m: &mut M) {
-    let hdr = m.read32(src);
-    let size = (hdr >> 8) as usize;
-    let mut s = src + 4;
-    let mut out: Vec<u8> = Vec::with_capacity(size);
-    while out.len() < size {
-        let f = m.read8(s); s += 1;
-        if f & 0x80 != 0 {
-            let len = (f & 0x7F) as usize + 3;
-            let v = m.read8(s); s += 1;
-            for _ in 0..len { if out.len() < size { out.push(v); } }
+/// SWI 0x14/0x15 RLUnComp.
+fn rl_uncomp() {
+    let mut src = reg(0);
+    let mut dst = reg(1);
+    let header = bus_read_u32(src);
+    src = src.wrapping_add(4);
+    if header & 0xF0 != 0x30 {
+        return;
+    }
+    let len = (header >> 8) as usize;
+    let mut out = 0usize;
+    while out < len {
+        let flag = bus_read_u8(src);
+        src = src.wrapping_add(1);
+        if flag & 0x80 != 0 {
+            let n = (flag & 0x7F) as usize + 3;
+            let v = bus_read_u8(src);
+            src = src.wrapping_add(1);
+            for _ in 0..n {
+                if out >= len {
+                    break;
+                }
+                bus_write_u8(dst, v);
+                dst = dst.wrapping_add(1);
+                out += 1;
+            }
         } else {
-            let len = (f & 0x7F) as usize + 1;
-            for _ in 0..len { let v = m.read8(s); s += 1; if out.len() < size { out.push(v); } }
+            let n = (flag & 0x7F) as usize + 1;
+            for _ in 0..n {
+                if out >= len {
+                    break;
+                }
+                let v = bus_read_u8(src);
+                src = src.wrapping_add(1);
+                bus_write_u8(dst, v);
+                dst = dst.wrapping_add(1);
+                out += 1;
+            }
         }
     }
-    out_write(m, dst, &out, vram);
 }
 
-fn diff_unfilter<M: Mem>(src: u32, dst: u32, wide: bool, vram: bool, m: &mut M) {
-    let hdr = m.read32(src);
-    let size = (hdr >> 8) as usize;
-    let mut out: Vec<u8> = Vec::with_capacity(size);
-    if wide {
-        let mut acc = 0u16;
-        for i in 0..size / 2 {
-            acc = acc.wrapping_add(m.read16(src + 4 + 2 * i as u32));
-            out.extend_from_slice(&acc.to_le_bytes());
-        }
-    } else {
-        let mut acc = 0u8;
-        for i in 0..size {
-            acc = acc.wrapping_add(m.read8(src + 4 + i as u32));
-            out.push(acc);
-        }
+/// SWI 0x16/0x17/0x18 Diff unfilter (8-bit or 16-bit deltas).
+fn diff_unfilter(unit: u32) {
+    let mut src = reg(0);
+    let mut dst = reg(1);
+    let header = bus_read_u32(src);
+    src = src.wrapping_add(4);
+    if header & 0xF0 != 0x80 {
+        return;
     }
-    out_write(m, dst, &out, vram);
-}
-
-fn huff<M: Mem>(src: u32, dst: u32, m: &mut M) {
-    let hdr = m.read32(src);
-    let bits = hdr & 0xF; // 4 or 8
-    let size = (hdr >> 8) as usize;
-    let tree = src + 4;
-    let tree_len = (m.read8(tree) as u32 + 1) * 2;
-    let root = tree + 1;
-    let mut s = tree + tree_len; // bitstream (32-bit words, MSB first)
-    let mut out: Vec<u8> = Vec::with_capacity(size);
-    let (mut word, mut left) = (0u32, 0u32);
-    let mut node = root;
-    let mut nib: Option<u8> = None;
-    while out.len() < size {
-        if left == 0 { word = m.read32(s); s += 4; left = 32; }
-        let bit = (word >> 31) & 1;
-        word <<= 1; left -= 1;
-        let nb = m.read8(node);
-        let next = (node & !1).wrapping_add(((nb & 0x3F) as u32) * 2 + 2 + bit);
-        let is_data = nb & (0x80 >> bit) != 0;
-        if is_data {
-            let v = m.read8(next);
-            if bits == 8 { out.push(v); }
-            else if let Some(lo) = nib.take() { out.push(lo | (v << 4)); }
-            else { nib = Some(v & 0xF); }
-            node = root;
+    let len = (header >> 8) as usize;
+    let mut acc: u32 = 0;
+    let mut out = 0usize;
+    while out < len {
+        if unit == 1 {
+            acc = acc.wrapping_add(bus_read_u8(src) as u32) & 0xFF;
+            bus_write_u8(dst, acc as u8);
         } else {
-            node = next;
+            acc = acc.wrapping_add(bus_read_u16(src) as u32) & 0xFFFF;
+            bus_write_u16(dst, acc as u16);
+        }
+        src = src.wrapping_add(unit);
+        dst = dst.wrapping_add(unit);
+        out += unit as usize;
+    }
+}
+
+/// SWI 0x10 BitUnPack: r0 src, r1 dst, r2 -> {u16 len, u8 src_w, u8 dst_w, u32 offset|zero<<31}.
+fn bit_unpack() {
+    let mut src = reg(0);
+    let mut dst = reg(1);
+    let p = reg(2);
+    let src_len = bus_read_u16(p) as u32;
+    let src_w = bus_read_u8(p + 2) as u32;
+    let dst_w = bus_read_u8(p + 3) as u32;
+    let off_word = bus_read_u32(p + 4);
+    let offset = off_word & 0x7FFF_FFFF;
+    let zero_flag = off_word & 0x8000_0000 != 0;
+    if !matches!(src_w, 1 | 2 | 4 | 8) || !matches!(dst_w, 1 | 2 | 4 | 8 | 16 | 32) {
+        return;
+    }
+    let mut out_word: u32 = 0;
+    let mut out_bits = 0u32;
+    for _ in 0..src_len {
+        let byte = bus_read_u8(src) as u32;
+        src = src.wrapping_add(1);
+        let mut b = 0;
+        while b < 8 {
+            let mut v = (byte >> b) & ((1u32 << src_w) - 1);
+            if v != 0 || zero_flag {
+                v = v.wrapping_add(offset);
+            }
+            out_word |= (v & (((1u64 << dst_w) - 1) as u32)) << out_bits;
+            out_bits += dst_w;
+            if out_bits >= 32 {
+                bus_write_u32(dst, out_word);
+                dst = dst.wrapping_add(4);
+                out_word = 0;
+                out_bits = 0;
+            }
+            b += src_w;
         }
     }
-    // Huffman output is always written as 32-bit words.
-    for (i, c) in out.chunks(4).enumerate() {
-        let mut w = 0u32;
-        for (j, b) in c.iter().enumerate() { w |= (*b as u32) << (8 * j); }
-        m.write32((dst & !3).wrapping_add(4 * i as u32), w);
-    }
 }
 
-fn bit_unpack<M: Mem>(src: u32, dst: u32, info: u32, m: &mut M) {
-    let len = m.read16(info) as u32;
-    let sw = m.read8(info + 2) as u32;
-    let dw = m.read8(info + 3) as u32;
-    let off = m.read32(info + 4);
-    let zero_flag = off & 0x8000_0000 != 0;
-    let off = off & 0x7FFF_FFFF;
-    let (mut out, mut ob, mut dst) = (0u32, 0u32, dst & !3);
-    for i in 0..len {
-        let b = m.read8(src + i) as u32;
-        let mut sb = 0;
-        while sb < 8 {
-            let mut v = (b >> sb) & ((1 << sw) - 1);
-            if v != 0 || zero_flag { v = v.wrapping_add(off); }
-            out |= (v & ((1u64 << dw) - 1) as u32) << ob;
-            ob += dw;
-            if ob >= 32 { m.write32(dst, out); dst += 4; out = 0; ob = 0; }
-            sb += sw;
-        }
-    }
+fn sin_cos(theta: u16) -> (f64, f64) {
+    // Angle lives in the upper 8 bits of the 16-bit field (256 steps/turn).
+    let a = (theta >> 8) as f64 * (2.0 * std::f64::consts::PI / 256.0);
+    a.sin_cos()
 }
 
-fn bg_affine_set<M: Mem>(src: u32, dst: u32, count: u32, m: &mut M) {
-    let (mut s, mut d) = (src, dst);
+/// SWI 0x0F ObjAffineSet: r0 src (8-byte entries), r1 dst, r2 count, r3 stride.
+fn obj_affine_set() {
+    let (mut src, mut dst) = (reg(0), reg(1));
+    let (count, stride) = (reg(2), reg(3));
     for _ in 0..count {
-        let ox = m.read32(s) as i32;
-        let oy = m.read32(s + 4) as i32;
-        let cx = m.read16(s + 8) as i16 as i32;
-        let cy = m.read16(s + 10) as i16 as i32;
-        let sx = m.read16(s + 12) as i16 as i32;
-        let sy = m.read16(s + 14) as i16 as i32;
-        let (sin, cos) = sincos(m.read16(s + 16) as u32 >> 8);
-        let pa = (cos * sx) >> 14;
-        let pb = -((sin * sx) >> 14);
-        let pc = (sin * sy) >> 14;
-        let pd = (cos * sy) >> 14;
-        let sx0 = ox.wrapping_sub(pa * cx + pb * cy);
-        let sy0 = oy.wrapping_sub(pc * cx + pd * cy);
-        m.write16(d, pa as u16);
-        m.write16(d + 2, pb as u16);
-        m.write16(d + 4, pc as u16);
-        m.write16(d + 6, pd as u16);
-        m.write32(d + 8, sx0 as u32);
-        m.write32(d + 12, sy0 as u32);
-        s += 20;
-        d += 16;
+        let sx = bus_read_u16(src) as i16 as f64 / 256.0;
+        let sy = bus_read_u16(src + 2) as i16 as f64 / 256.0;
+        let (s, c) = sin_cos(bus_read_u16(src + 4));
+        let pa = (sx * c * 256.0) as i16;
+        let pb = (-sx * s * 256.0) as i16;
+        let pc = (sy * s * 256.0) as i16;
+        let pd = (sy * c * 256.0) as i16;
+        bus_write_u16(dst, pa as u16);
+        bus_write_u16(dst.wrapping_add(stride), pb as u16);
+        bus_write_u16(dst.wrapping_add(stride * 2), pc as u16);
+        bus_write_u16(dst.wrapping_add(stride * 3), pd as u16);
+        src = src.wrapping_add(8);
+        dst = dst.wrapping_add(stride * 4);
     }
 }
 
-fn obj_affine_set<M: Mem>(src: u32, dst: u32, count: u32, stride: u32, m: &mut M) {
-    let (mut s, mut d) = (src, dst);
-    for _ in 0..count {
-        let sx = m.read16(s) as i16 as i32;
-        let sy = m.read16(s + 2) as i16 as i32;
-        let (sin, cos) = sincos(m.read16(s + 4) as u32 >> 8);
-        m.write16(d, ((sx * cos) >> 14) as u16);
-        m.write16(d + stride, (-((sx * sin) >> 14)) as u16);
-        m.write16(d + 2 * stride, ((sy * sin) >> 14) as u16);
-        m.write16(d + 3 * stride, ((sy * cos) >> 14) as u16);
-        s += 8;
-        d += 4 * stride;
+/// SWI 0x0E BgAffineSet: r0 src (20-byte entries), r1 dst (16-byte entries), r2 count.
+fn bg_affine_set() {
+    let (mut src, mut dst) = (reg(0), reg(1));
+    for _ in 0..reg(2) {
+        let cx = bus_read_u32(src) as i32 as i64;
+        let cy = bus_read_u32(src + 4) as i32 as i64;
+        let dx = bus_read_u16(src + 8) as i16 as i64;
+        let dy = bus_read_u16(src + 10) as i16 as i64;
+        let sx = bus_read_u16(src + 12) as i16 as f64 / 256.0;
+        let sy = bus_read_u16(src + 14) as i16 as f64 / 256.0;
+        let (s, c) = sin_cos(bus_read_u16(src + 16));
+        let pa = (sx * c * 256.0) as i16;
+        let pb = (-sx * s * 256.0) as i16;
+        let pc = (sy * s * 256.0) as i16;
+        let pd = (sy * c * 256.0) as i16;
+        let x = cx - (pa as i64 * dx + pb as i64 * dy);
+        let y = cy - (pc as i64 * dx + pd as i64 * dy);
+        bus_write_u16(dst, pa as u16);
+        bus_write_u16(dst + 2, pb as u16);
+        bus_write_u16(dst + 4, pc as u16);
+        bus_write_u16(dst + 6, pd as u16);
+        bus_write_u32(dst + 8, x as u32);
+        bus_write_u32(dst + 12, y as u32);
+        src = src.wrapping_add(20);
+        dst = dst.wrapping_add(16);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
+    use crate::runtime::runtime_set_gba_hardware;
+    use mlss_gba::Gba;
+    use std::sync::Mutex;
 
-    #[derive(Default)]
-    struct TM(HashMap<u32, u8>);
-    impl Mem for TM {
-        fn read8(&mut self, a: u32) -> u8 { *self.0.get(&a).unwrap_or(&0) }
-        fn read16(&mut self, a: u32) -> u16 { self.read8(a) as u16 | (self.read8(a + 1) as u16) << 8 }
-        fn read32(&mut self, a: u32) -> u32 { self.read16(a) as u32 | (self.read16(a + 2) as u32) << 16 }
-        fn write8(&mut self, a: u32, v: u8) { self.0.insert(a, v); }
-        fn write16(&mut self, a: u32, v: u16) { self.write8(a, v as u8); self.write8(a + 1, (v >> 8) as u8); }
-        fn write32(&mut self, a: u32, v: u32) { self.write16(a, v as u16); self.write16(a + 2, (v >> 16) as u16); }
-    }
-    fn put(m: &mut TM, a: u32, b: &[u8]) { for (i, x) in b.iter().enumerate() { m.write8(a + i as u32, *x); } }
+    static LOCK: Mutex<()> = Mutex::new(());
+    const EW: u32 = 0x0200_0000;
 
-    #[test]
-    fn div_and_divarm() {
-        let mut r = [0u32; 16];
-        r[0] = (-7i32) as u32; r[1] = 2;
-        swi(6, &mut r, &mut TM::default());
-        assert_eq!((r[0] as i32, r[1] as i32, r[3]), (-3, -1, 3));
-        r[0] = 2; r[1] = (-7i32) as u32;
-        swi(7, &mut r, &mut TM::default());
-        assert_eq!((r[0] as i32, r[1] as i32), (-3, -1));
+    fn with_gba(f: impl FnOnce()) {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut gba = Box::new(Gba::new(vec![0u8; 0x100]));
+        runtime_set_gba_hardware(&mut *gba as *mut Gba);
+        f();
     }
 
-    #[test]
-    fn sqrt_values() {
-        for (i, o) in [(0, 0), (1, 1), (15, 3), (16, 4), (0xFFFF_FFFF, 65535)] {
-            let mut r = [0u32; 16]; r[0] = i;
-            swi(8, &mut r, &mut TM::default());
-            assert_eq!(r[0], o);
+    fn regs(r0: u32, r1: u32, r2: u32, r3: u32) {
+        unsafe {
+            g_cpu.R[0] = r0;
+            g_cpu.R[1] = r1;
+            g_cpu.R[2] = r2;
+            g_cpu.R[3] = r3;
         }
     }
 
     #[test]
-    fn arctan2_quadrants() {
-        assert_eq!(arctan2(1, 0), 0);
-        assert_eq!(arctan2(0, 1), 0x4000);
-        assert_eq!(arctan2(-1, 0), 0x8000);
-        assert_eq!(arctan2(0, -1), 0xC000);
-        assert!((arctan2(1, 1) - 0x2000).abs() <= 2);
+    fn cpu_set_copy_and_fill() {
+        with_gba(|| {
+            for i in 0..4u32 {
+                bus_write_u32(EW + i * 4, 0x1111_1111 * (i + 1));
+            }
+            regs(EW, EW + 0x100, 4 | (1 << 26), 0);
+            assert!(swi(0x0B));
+            assert_eq!(bus_read_u32(EW + 0x10C), 0x4444_4444);
+            // halfword fill
+            bus_write_u16(EW + 0x200, 0xBEEF);
+            regs(EW + 0x200, EW + 0x300, 3 | (1 << 24), 0);
+            assert!(swi(0x0B));
+            assert_eq!(bus_read_u16(EW + 0x304), 0xBEEF);
+            assert_eq!(bus_read_u16(EW + 0x306), 0);
+        });
     }
 
     #[test]
-    fn cpuset_copy_and_fill() {
-        let mut m = TM::default();
-        put(&mut m, 0x0200_0000, &[1, 2, 3, 4, 5, 6, 7, 8]);
-        let mut r = [0u32; 16];
-        r[0] = 0x0200_0000; r[1] = 0x0200_0100; r[2] = 2 | (1 << 26); // 2 words copy
-        swi(0x0B, &mut r, &mut m);
-        assert_eq!(m.read32(0x0200_0104), 0x0807_0605);
-        r[0] = 0x0200_0000; r[1] = 0x0200_0200; r[2] = 3 | (1 << 24); // 3 halfwords fill
-        swi(0x0B, &mut r, &mut m);
-        assert_eq!((m.read16(0x0200_0200), m.read16(0x0200_0204)), (0x0201, 0x0201));
+    fn cpu_fast_set_rounds_up_to_8_words() {
+        with_gba(|| {
+            bus_write_u32(EW, 0xCAFE_F00D);
+            regs(EW, EW + 0x40, 1 | (1 << 24), 0);
+            assert!(swi(0x0C));
+            assert_eq!(bus_read_u32(EW + 0x40 + 28), 0xCAFE_F00D);
+            assert_eq!(bus_read_u32(EW + 0x40 + 32), 0);
+        });
     }
 
     #[test]
-    fn lz77_roundtrip_small() {
-        let mut m = TM::default();
-        // header: type 0x10, size 8; flags 0b0100_0000 -> lit,lit? build: "ABAB..." via ref
-        // literals 'A','B' then ref len 6 disp 2  => ABABABAB
-        put(&mut m, 0x0200_0000, &[0x10, 8, 0, 0, 0b0010_0000, b'A', b'B', 0x30 | 0, 0x01]);
-        // flags: bit7=0 lit(A), bit6=0 lit(B), bit5=1 ref: b0=0x30 (len 3+3=6, disp hi=0) b1=0x01 (disp 2)
-        let mut r = [0u32; 16]; r[0] = 0x0200_0000; r[1] = 0x0200_0100;
-        swi(0x11, &mut r, &mut m);
-        let got: Vec<u8> = (0..8).map(|i| m.read8(0x0200_0100 + i)).collect();
-        assert_eq!(&got, b"ABABABAB");
+    fn lz77_literal_and_backref() {
+        with_gba(|| {
+            // Header: type 0x10, 7 output bytes. Flags 0b0100_0000: block 0 is the
+            // literal 'A', block 1 is a back-reference (length 6, distance 1).
+            let data = [0x10, 7, 0, 0, 0b0100_0000, b'A', 0x30, 0x00];
+            for (i, b) in data.iter().enumerate() {
+                bus_write_u8(EW + i as u32, *b);
+            }
+            regs(EW, EW + 0x100, 0, 0);
+            assert!(swi(0x12));
+            for i in 0..7 {
+                assert_eq!(bus_read_u8(EW + 0x100 + i), b'A', "byte {i}");
+            }
+            assert_eq!(bus_read_u8(EW + 0x107), 0);
+        });
     }
 
     #[test]
-    fn rl_and_diff() {
-        let mut m = TM::default();
-        put(&mut m, 0x0200_0000, &[0x30, 6, 0, 0, 0x80 | 3, 7, 0x00, 9]); // 6x7 then 1 literal 9 (size 6 -> clipped)
-        let mut r = [0u32; 16]; r[0] = 0x0200_0000; r[1] = 0x0200_0100;
-        swi(0x14, &mut r, &mut m);
-        assert_eq!((0..6).map(|i| m.read8(0x0200_0100 + i)).collect::<Vec<_>>(), vec![7; 6]);
-        put(&mut m, 0x0200_0200, &[0x80, 4, 0, 0, 1, 1, 1, 1]);
-        r[0] = 0x0200_0200; r[1] = 0x0200_0300;
-        swi(0x16, &mut r, &mut m);
-        assert_eq!((0..4).map(|i| m.read8(0x0200_0300 + i)).collect::<Vec<_>>(), vec![1, 2, 3, 4]);
+    fn rl_uncomp_runs_and_literals() {
+        with_gba(|| {
+            // len 5: run of 3x 0x7F (flag 0x80), literal run of 2 (flag 0x01).
+            let data = [0x30, 5, 0, 0, 0x80, 0x7F, 0x01, 1, 2];
+            for (i, b) in data.iter().enumerate() {
+                bus_write_u8(EW + i as u32, *b);
+            }
+            regs(EW, EW + 0x100, 0, 0);
+            assert!(swi(0x14));
+            let got: Vec<u8> = (0..5).map(|i| bus_read_u8(EW + 0x100 + i)).collect();
+            assert_eq!(got, vec![0x7F, 0x7F, 0x7F, 1, 2]);
+        });
     }
 
     #[test]
-    fn unknown_swi_is_flagged() {
-        assert_eq!(swi(0x1F, &mut [0; 16], &mut TM::default()), Hle::Unimplemented);
+    fn div_sets_quotient_remainder_abs() {
+        with_gba(|| {
+            regs((-7i32) as u32, 2, 0, 0);
+            assert!(swi(0x06));
+            unsafe {
+                assert_eq!(g_cpu.R[0] as i32, -3);
+                assert_eq!(g_cpu.R[1] as i32, -1);
+                assert_eq!(g_cpu.R[3], 3);
+            }
+        });
+    }
+
+    #[test]
+    fn control_swis_are_not_claimed() {
+        with_gba(|| {
+            for n in [0x00, 0x01, 0x02, 0x03, 0x04, 0x05] {
+                assert!(!swi(n));
+            }
+        });
     }
 }

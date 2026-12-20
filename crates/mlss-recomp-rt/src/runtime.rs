@@ -334,22 +334,17 @@ pub extern "C" fn runtime_swi(swi_imm: u32) {
                 return;
             }
         }
-        let mut regs = cpu().R;
-        let res = bios_hle::swi(swi_imm, &mut regs, &mut BusMem);
-        let pc = cpu().R[15];
-        cpu().R = regs;
-        cpu().R[15] = pc;
-        match res {
-            bios_hle::Hle::Done => {}
-            bios_hle::Hle::Halt => frame_yield(),
-            bios_hle::Hle::IntrWait { discard_old, mask } => {
-                if discard_old {
-                    let f = bus_read_u16(bios_hle::BIOS_IF_ADDR);
-                    bus_write_u16(bios_hle::BIOS_IF_ADDR, f & !mask);
-                }
-                frame_yield();
-            }
-            bios_hle::Hle::SoftReset { entry } => {
+        // Data-processing BIOS calls (Div, CpuSet, CpuFastSet, LZ77, RLUnComp,
+        // BitUnPack, affine sets, ...) use the real BIOS numbering.
+        if crate::bios_hle::swi(swi_imm) {
+            return;
+        }
+
+        // Control-flow BIOS calls.
+        match swi_imm {
+            0x00 => {
+                // SoftReset — reset CPU state, keep running
+                let entry = cpu().R[0];
                 eprintln!("[swi] SoftReset -> {:#010x}", entry);
                 let mut a = 0x0300_7E00;
                 while a < 0x0300_8000 {
@@ -364,7 +359,22 @@ pub extern "C" fn runtime_swi(swi_imm: u32) {
                 c.cpsr = 0x1F;
                 c.R[15] = entry;
             }
-            bios_hle::Hle::Unimplemented => {
+            0x02 => {
+                // Halt — wait for VBlank / IRQ
+                eprintln!("[swi] Halt");
+                frame_yield();
+            }
+            0x04 => {
+                // IntrWait
+                eprintln!("[swi] IntrWait");
+                frame_yield();
+            }
+            0x05 => {
+                // VBlankIntrWait
+                eprintln!("[swi] VBlankIntrWait");
+                frame_yield();
+            }
+            _ => {
                 eprintln!(
                     "[swi] SWI {swi_imm:#x} has no HLE implementation (pc={:#010x}) — ignored",
                     cpu().R[15]
