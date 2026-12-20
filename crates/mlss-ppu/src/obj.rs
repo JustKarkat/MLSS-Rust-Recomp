@@ -9,7 +9,7 @@ use crate::mem::Mem;
 use crate::renderer::ObjLayers;
 use crate::SCREEN_W;
 
-pub fn render_obj_row(mem: &Mem, dispcnt: u16, _mode: u16, y: usize, layers: &mut ObjLayers) {
+pub fn render_obj_row(mem: &Mem, dispcnt: u16, mode: u16, y: usize, layers: &mut ObjLayers) {
     let obj_on = (dispcnt & 0x1000) != 0;
     let objwin_on = (dispcnt & 0x8000) != 0;
     if !obj_on && !objwin_on {
@@ -47,15 +47,14 @@ pub fn render_obj_row(mem: &Mem, dispcnt: u16, _mode: u16, y: usize, layers: &mu
         let (w, h) = sprite_size(a0 >> 14, (a1 >> 14) & 3);
         let (bw, bh) = if double { (w * 2, h * 2) } else { (w, h) };
 
-        let mut y0 = (a0 & 0xFF) as i32;
-        if y0 >= 128 {
-            y0 -= 256; // GBA OBJ Y is signed 8-bit: 128->-128, ..., 255->-1
-        }
-        let yi = y as i32;
-        if yi < y0 || yi >= y0 + bh as i32 {
+        // OBJ Y is 8 bits and wraps modulo 256, so a sprite with y0 near the
+        // bottom of that range (e.g. y0 = 0xF8) is drawn at the top of the
+        // screen too.
+        let y0 = (a0 & 0xFF) as usize;
+        let py = (y + 256 - y0) & 0xFF;
+        if py >= bh {
             continue;
         }
-        let py = (yi - y0) as usize;
         // GBA OBJ X is signed 9-bit: 256->-256, ..., 511->-1. Sign-extend so
         // sprites whose left edge is negative still show their rightmost pixels
         // entering from the left screen edge.
@@ -67,6 +66,11 @@ pub fn render_obj_row(mem: &Mem, dispcnt: u16, _mode: u16, y: usize, layers: &mu
         let color_spec = ((a0 >> 13) & 0x7) as usize;
         let bank = ((a2 >> 12) & 0xF) as usize;
         let tile = (a2 & 0x03FF) as usize;
+        // In bitmap modes (3–5) OBJ VRAM starts at 0x14000, so tiles 0-511
+        // are not drawable.
+        if mode >= 3 && tile < 512 {
+            continue;
+        }
         let prio = ((a2 >> 10) & 3) as usize;
         let hflip = !rot && (a1 & 0x1000) != 0;
         let vflip = !rot && (a1 & 0x2000) != 0;
@@ -104,8 +108,8 @@ pub fn render_obj_row(mem: &Mem, dispcnt: u16, _mode: u16, y: usize, layers: &mu
                 }
             } else {
                 Some((
-                    if hflip { w - 1 - qx } else { qx },
-                    if vflip { h - 1 - qy } else { qy },
+                    if hflip { bw - 1 - qx } else { qx },
+                    if vflip { bh - 1 - qy } else { qy },
                 ))
             };
             let (tx, ty) = match tex {
@@ -201,10 +205,13 @@ fn sample_obj_texel(
             // 8bpp tile sprite (256/1 palette)
             let tc = tx / 8;
             let tr = ty / 8;
+            // The tile number always counts 32-byte blocks, even for 8bpp, where
+            // each tile spans two blocks (hence the *32 base and *64 tile step).
+            // In 2D mapping a tile row is 32 blocks (1024 bytes) apart.
             let addr = if one_dim {
-                tile * 64 + tr * (w / 8) * 64 + tc * 64 + (ty % 8) * 8 + (tx % 8)
+                tile * 32 + tr * (w / 8) * 64 + tc * 64 + (ty % 8) * 8 + (tx % 8)
             } else {
-                ((tile + tc + tr * 16) & 0x3FF) * 64 + (ty % 8) * 8 + (tx % 8)
+                ((tile * 32) + tr * 1024 + tc * 64 + (ty % 8) * 8 + (tx % 8)) & 0x7FFF
             };
             let idx = mem.vram_obj(addr) as usize;
             if idx == 0 {

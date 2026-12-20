@@ -62,11 +62,25 @@ fn read_block(buf: &[u8], off: u32, size: Size) -> u32 {
     }
 }
 
-fn read_vram(g: &crate::Gba, addr: u32, size: Size) -> u32 {
-    // VRAM is 64K with a 32K mirror of 32..96K at 64..96K.
+/// Map a 0x06xxxxxx address into the 96 KiB VRAM array.
+///
+/// VRAM is 128 KiB of address space: 0x00000-0x17FFF is real memory
+/// (64 KiB BG + 32 KiB OBJ) and 0x18000-0x1FFFF mirrors the OBJ block
+/// (0x10000-0x17FFF). The mirror starts at 0x18000, NOT 0x14000: folding
+/// from 0x14000 sends the upper half of OBJ tile memory (tiles 512+) into
+/// BG memory, which corrupts both sprites and backgrounds.
+#[inline]
+fn vram_offset(addr: u32) -> u32 {
     let a = addr & 0x1_FFFF;
-    let off = if a >= 0x1_4000 { a - 0x8000 } else { a };
-    read_block(&g.vram, off, size)
+    if a >= 0x1_8000 {
+        a - 0x8000
+    } else {
+        a
+    }
+}
+
+fn read_vram(g: &crate::Gba, addr: u32, size: Size) -> u32 {
+    read_block(&g.vram, vram_offset(addr), size)
 }
 
 fn read_rom(g: &crate::Gba, addr: u32, size: Size) -> u32 {
@@ -169,7 +183,12 @@ pub fn write(g: &mut crate::Gba, addr: u32, size: Size, value: u32) {
 }
 
 fn write_block(buf: &mut [u8], off: u32, size: Size, value: u32) {
-    let off = off as usize;
+    // The bus ignores the low address bits of halfword/word stores.
+    let off = match size {
+        Size::Byte => off,
+        Size::Half => off & !1,
+        Size::Word => off & !3,
+    } as usize;
     let off = off % buf.len().max(1);
     let bytes = value.to_le_bytes();
     match size {
@@ -192,9 +211,7 @@ fn write_block(buf: &mut [u8], off: u32, size: Size, value: u32) {
 }
 
 fn write_vram(buf: &mut [u8], addr: u32, size: Size, value: u32) {
-    let a = addr & 0x1_FFFF;
-    let off = if a >= 0x1_4000 { a - 0x8000 } else { a };
-    write_block(buf, off, size, value);
+    write_block(buf, vram_offset(addr), size, value);
 }
 
 fn write_io(g: &mut crate::Gba, off: u32, size: Size, value: u32) {
@@ -357,5 +374,41 @@ fn write_io(g: &mut crate::Gba, off: u32, size: Size, value: u32) {
             // IME
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vram_mirror_starts_at_0x18000() {
+        // Offsets below 0x18000 are identity (BG 64K + OBJ 32K).
+        assert_eq!(vram_offset(0x0600_0000), 0x0_0000);
+        assert_eq!(vram_offset(0x0600_FFFF), 0x0_FFFF);
+        assert_eq!(vram_offset(0x0601_4000), 0x1_4000); // upper OBJ tiles
+        assert_eq!(vram_offset(0x0601_7FFF), 0x1_7FFF);
+        // 0x18000-0x1FFFF mirrors 0x10000-0x17FFF.
+        assert_eq!(vram_offset(0x0601_8000), 0x1_0000);
+        assert_eq!(vram_offset(0x0601_FFFF), 0x1_7FFF);
+        // And the whole 128K repeats every 0x20000.
+        assert_eq!(vram_offset(0x0602_0000), 0x0_0000);
+    }
+
+    #[test]
+    fn upper_obj_vram_does_not_alias_bg_vram() {
+        let mut buf = vec![0u8; 0x1_8000];
+        write_vram(&mut buf, 0x0601_4000, Size::Word, 0xDEAD_BEEF);
+        assert_eq!(&buf[0x1_4000..0x1_4004], &[0xEF, 0xBE, 0xAD, 0xDE]);
+        assert!(buf[0xC000..0x1_0000].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn halfword_and_word_writes_are_aligned() {
+        let mut buf = vec![0u8; 16];
+        write_block(&mut buf, 3, Size::Half, 0xAABB);
+        assert_eq!(&buf[2..4], &[0xBB, 0xAA]);
+        write_block(&mut buf, 9, Size::Word, 0x1122_3344);
+        assert_eq!(&buf[8..12], &[0x44, 0x33, 0x22, 0x11]);
     }
 }
