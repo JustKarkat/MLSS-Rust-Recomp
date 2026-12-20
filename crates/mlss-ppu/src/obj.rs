@@ -49,7 +49,13 @@ pub fn render_obj_row(mem: &Mem, dispcnt: u16, _mode: u16, y: usize, layers: &mu
             continue;
         }
         let py = y - y0;
-        let x0 = (a1 & 0x01FF) as i32;
+        let x0 = (a1 & 0x01FF) as usize;
+        // GBA clips OBJ X at 256: positions 256-511 place the sprite's left
+        // edge entirely off-screen right. Wrapping modulo 512 would cause
+        // off-screen-right sprites to partially reappear on the left edge.
+        if x0 >= SCREEN_W {
+            continue;
+        }
 
         let color_spec = ((a0 >> 13) & 1) as usize;
         let bank = ((a2 >> 12) & 0xF) as usize;
@@ -66,8 +72,7 @@ pub fn render_obj_row(mem: &Mem, dispcnt: u16, _mode: u16, y: usize, layers: &mu
         };
 
         for px in 0..bw {
-            // OBJ X coordinates wrap modulo 512 on hardware.
-            let sx = ((x0 + px as i32) & 0x1FF) as usize;
+            let sx = x0 + px;
             if sx >= SCREEN_W {
                 continue;
             }
