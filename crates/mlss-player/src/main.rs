@@ -41,10 +41,14 @@ struct App {
     pending_keys: Vec<KeyEvent>,
     /// Set when P is pressed; causes the next rendered frame to be saved as a PNG.
     screenshot_pending: bool,
+    /// Auto-screenshot interval in frames (0 = disabled).
+    auto_screenshot_frames: u64,
+    /// Frames remaining until the next auto-screenshot.
+    auto_screenshot_counter: u64,
 }
 
 impl App {
-    fn new() -> Self {
+    fn new(auto_screenshot_frames: u64) -> Self {
         Self {
             gba: None,
             window: None,
@@ -58,6 +62,8 @@ impl App {
             audio: None,
             pending_keys: Vec::new(),
             screenshot_pending: false,
+            auto_screenshot_frames,
+            auto_screenshot_counter: auto_screenshot_frames,
         }
     }
 }
@@ -74,7 +80,7 @@ impl ApplicationHandler for App {
             self.window = Some(window);
             
             // Create GBA hardware with ROM
-            let (rom_path, _accepted_args) = parse_args();
+            let (rom_path, ..) = parse_args();
             let rom = load_rom(rom_path.as_deref());
             let mut gba = Gba::new(rom);
             gba.boot();
@@ -172,7 +178,7 @@ impl ApplicationHandler for App {
                     }
                 }
 
-                // Screenshot on demand (F12): save the frame just rendered.
+                // Screenshot on demand (P): save the frame just rendered.
                 if self.screenshot_pending {
                     self.screenshot_pending = false;
                     let ts = std::time::SystemTime::now()
@@ -185,6 +191,27 @@ impl ApplicationHandler for App {
                             eprintln!("screenshot {} failed: {e}", path.display());
                         } else {
                             eprintln!("screenshot saved to {}", path.display());
+                        }
+                    }
+                }
+
+                // Auto-screenshot at intervals for testing (only when
+                // --auto-screenshot <frames> was passed on the CLI).
+                if self.auto_screenshot_frames > 0 {
+                    self.auto_screenshot_counter -= 1;
+                    if self.auto_screenshot_counter == 0 {
+                        self.auto_screenshot_counter = self.auto_screenshot_frames;
+                        let ts = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_secs();
+                        let path = std::path::PathBuf::from(format!("mlss-auto-{ts}.png"));
+                        if let Some(renderer) = &mut self.renderer {
+                            if let Err(e) = renderer.screenshot(&path) {
+                                eprintln!("auto-screenshot {} failed: {e}", path.display());
+                            } else {
+                                eprintln!("auto-screenshot saved to {}", path.display());
+                            }
                         }
                     }
                 }
@@ -252,13 +279,19 @@ fn load_rom(override_path: Option<&str>) -> Vec<u8> {
 
 /// Minimal CLI: `--rom <path>` plus the launcher-facing flags we accept but
 /// defer honoring until their systems exist.
-fn parse_args() -> (Option<String>, Vec<String>) {
+fn parse_args() -> (Option<String>, Vec<String>, u64) {
     let mut rom = None;
     let mut accepted = Vec::new();
+    let mut auto_screenshot_frames = 0u64;
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--rom" => rom = it.next(),
+            "--auto-screenshot" => {
+                if let Some(v) = it.next() {
+                    auto_screenshot_frames = v.parse().unwrap_or(0);
+                }
+            }
             "--fullscreen" | "--vsync" | "--fast-forward" => accepted.push(arg),
             "--scale" | "--volume" | "--sample-rate" | "--bios" => {
                 if let Some(v) = it.next() {
@@ -268,7 +301,7 @@ fn parse_args() -> (Option<String>, Vec<String>) {
             other => eprintln!("[mlss-player] ignoring unknown arg: {other}"),
         }
     }
-    (rom, accepted)
+    (rom, accepted, auto_screenshot_frames)
 }
 
 /// Update input state from keyboard event
@@ -298,7 +331,8 @@ fn main() {
 
     let event_loop = EventLoop::new().unwrap();
 
-    let mut app = App::new();
+    let (_rom, _accepted, auto_screenshot_frames) = parse_args();
+    let mut app = App::new(auto_screenshot_frames);
 
     event_loop.run_app(&mut app).unwrap();
 }
