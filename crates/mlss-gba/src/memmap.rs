@@ -11,7 +11,15 @@ pub fn read(g: &mut crate::Gba, addr: u32, size: Size) -> u32 {
         0x2 => read_block(&g.ewram, a & 0x3_FFFF, size),
         // IWRAM 32K at 0x03000000, mirrored at 0x03008000..0x03010000.
         0x3 => read_block(&g.iwram, a & 0x7FFF, size),
-        0x4 => read_io(g, a & 0x3FF, size),
+        0x4 => {
+        // 0x04000000-0x040003FF: I/O registers
+        // 0x04000400-0x040007FF: OAM (Object Attribute Memory)
+        if a >= 0x04000400 {
+            read_block(&g.oam, (a - 0x04000400) as u32, size)
+        } else {
+            read_io(g, a & 0x3FF, size)
+        }
+    }
         0x5 => read_block(&g.pal, a & 0x3FF, size),
         0x6 => read_vram(g, a, size),
         0x7 => read_block(&g.oam, a & 0x3FF, size),
@@ -126,7 +134,15 @@ pub fn write(g: &mut crate::Gba, addr: u32, size: Size, value: u32) {
             }
             write_block(&mut g.iwram, a & 0x7FFF, size, value)
         }
-        0x4 => write_io(g, a & 0x3FF, size, value),
+        0x4 => {
+        // 0x04000000-0x040003FF: I/O registers
+        // 0x04000400-0x040007FF: OAM (Object Attribute Memory)
+        if a >= 0x04000400 {
+            write_block(&mut g.oam, (a - 0x04000400) as u32, size, value)
+        } else {
+            write_io(g, a & 0x3FF, size, value)
+        }
+    }
         0x5 => write_block(&mut g.pal, a & 0x3FF, size, value),
         0x6 => write_vram(&mut g.vram, a, size, value),
         0x7 => write_block(&mut g.oam, a & 0x3FF, size, value),
