@@ -131,8 +131,8 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {
-                // F12 saves a screenshot of the current GBA frame.
-                if event.physical_key == PhysicalKey::Code(KeyCode::F12)
+                // 'P' saves a screenshot of the current GBA frame.
+                if event.physical_key == PhysicalKey::Code(KeyCode::KeyP)
                     && event.state == ElementState::Pressed
                 {
                     self.screenshot_pending = true;

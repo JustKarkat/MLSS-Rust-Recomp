@@ -12,3 +12,6 @@
 # local config
 *.toml.local
 __pycache__/
+
+# personal screenshot outputs (not source)
+*.png
